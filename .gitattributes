@@ -1,0 +1,8 @@
+*.ts
+*.tsx
+*.js
+*.mjs
+*.json
+*.md
+*.sql
+!package-lock.json

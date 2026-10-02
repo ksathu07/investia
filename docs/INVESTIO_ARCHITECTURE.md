@@ -1,8 +1,12 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> Status: **PHASE 0 complete** (repository audit). Document written *before* any code.
-> Scope: architecture assessment of the existing repository, target architecture, database plan,
-> AI architecture, security plan, risks, and phased implementation plan.
+> **Status: PHASE 0–2 complete and verified.** Document written *before* any code, then updated
+> with the as-built result.
+> - Phase 0 (audit) → §1
+> - Phase 1 (architecture + database) → §5, §17.1
+> - Phase 2 (authentication + RBAC) → §4, §9, §17.2
+>
+> Later phases are specified but **not implemented**. §17 records the verified current state.
 
 ---
 
@@ -576,7 +580,53 @@ Recorded in `docs/adr/`:
 
 ---
 
-## 17. Current State
+## 17. Current State (verified)
 
-**Phase 0 complete.** Phase 1 (scaffold + database) is the next action.
-Nothing in the brief's Definition of Done is implemented yet; this document does not claim otherwise.
+`npm run verify` (typecheck → lint → test → build) passes. Nothing below is claimed unless it was
+built and executed.
+
+### 17.1 Phase 1 — Delivered
+
+| Item | Verified result |
+| --- | --- |
+| Project scaffold | Next.js 16.3.8 · React 19.3 · TypeScript 5.9.3 `strict` + `noUncheckedIndexedAccess` |
+| Lint | ESLint 9 flat config with type-aware rules; **0 errors, 0 warnings** |
+| Tests | Vitest 5, two projects (`server`, `ui`), real Postgres per test file |
+| Database schema | **58 tables · 42 enums · 91 foreign keys · 70 check constraints · 201 indexes · 750 columns** |
+| Migrations | Applied from zero by `npm run db:migrate`; reference data seeded (5 roles, 89 capability grants, 27 skills) |
+| Schema verification | `npm run db:verify` asserts table presence, absence of unexpected tables, **absence of forbidden columns** (compliance + AI safety), FK/check minimums, critical indexes, and the partial-uniqueness invariant on current AI twins |
+| Dual driver | PGlite (dev/test) and node-postgres (prod), identical SQL; production refuses to boot on PGlite |
+| Structured logging | Pino JSON, `silent` level for tests, credential redaction, request-id propagation |
+| Typed errors | One `AppError` hierarchy → one HTTP mapper; no stack traces or driver messages to clients |
+| Environment contract | Zod-validated at boot, fail-fast in production, documented in `.env.example` |
+| Storage abstraction | Local + S3 (hand-rolled SigV4), magic-byte sniffing, traversal-proof paths, per-user key namespacing |
+| Mail abstraction | Console (dev) + SMTP, single-use verification/reset tokens |
+| Landing page | Premium marketing surface. No fabricated logos, statistics or testimonials |
+
+### 17.2 Phase 2 — Delivered
+
+| Item | Verified result |
+| --- | --- |
+| Registration | Transactional (user + profile + roles); `ADMIN` not self-assignable; strict schemas reject unknown fields |
+| Login | Enumeration-resistant (identical code *and* message for unknown account vs. wrong password); timing equalised for unknown accounts; scrypt verification with transparent re-hash |
+| Lockout | Progressive: lock after `LOGIN_MAX_ATTEMPTS`, counter resets on success |
+| Sessions | Opaque 32-byte tokens; **only SHA-256 stored**; absolute + idle expiry; rotation with lineage; instant revocation; **password reset revokes every session**; suspended accounts cannot resolve |
+| RBAC | 5 roles as data, 89 capability grants, `assertCan` / `assertCanOn` default-deny chokepoints, single superuser flag |
+| HTTP pipeline | `requestId → same-origin → CSRF → session → rate limit → auth → handler`, applied uniformly via `defineRoute` |
+| CSRF | Double-submit cookie + `Origin` / `Sec-Fetch-Site` verification, constant-time compare |
+| Rate limiting | Per-class budgets (auth 5/min, AI, search, upload); memory and Postgres drivers |
+| Audit logging | Append-only; sanitised metadata; covers every authentication outcome and state change |
+| API surface | `/api/health`, `/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/session` |
+| Tests | **46 passing** (16 password/crypto unit, 30 auth + RBAC integration against real Postgres) |
+
+### 17.3 Not yet built
+
+Phases 3–14. The **schema** for profile, projects, skills, evidence, verification, AI twin, potential
+assessments, mentorship, opportunities, support, notifications, messaging, documents, admin and ops
+exists and is migrated — but **the services, routes and UI do not exist**. Nothing is stubbed or
+faked; those routes are simply not there.
+
+### 17.4 Next action — Phase 3
+
+Profile, privacy, skills, projects and milestones: schemas → services → routes, with the
+`recomputeProjectHealth` derivation that keeps progress metrics honest.

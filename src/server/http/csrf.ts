@@ -2,6 +2,7 @@ import { AppError } from '../lib/errors';
 import { contextLogger, LOG_EVENTS } from '../lib/logger';
 import { safeEqual, generateOpaqueToken } from '../auth/password';
 import { getEnv } from '../lib/env';
+import { SESSION_COOKIE_NAME } from '../auth/cookies';
 
 /**
  * CSRF protection.
@@ -60,15 +61,32 @@ export interface CsrfCookieReader {
 /**
  * Enforce CSRF for unsafe methods.
  *
- * Requests authenticated purely by the session cookie must pass. Requests that
- * carry an explicit `Authorization` header (machine clients) are exempt, because
- * a browser cannot be tricked into sending a header it does not have — the token
- * would have to come from the attacker, which is the point of authentication.
+ * The rule is precise about *which* requests need protection:
+ *
+ *  - A request authenticated **by the session cookie** carries ambient authority.
+ *    A third-party page can make the browser send that cookie, so the double-submit
+ *    token is mandatory. This is the case that actually matters.
+ *  - A request with **no session cookie** carries none. An anonymous
+ *    register/login has nothing to abuse: an attacker cannot make the victim's
+ *    browser submit the victim's own credentials. Requiring a token here would mean
+ *    a user who has not yet called `/api/auth/session` simply cannot log in — a
+ *    confusing failure with no security benefit.
+ *  - A request carrying an explicit `Authorization` header is exempt, because a
+ *    browser cannot be tricked into sending a header it does not have.
+ *
+ * When a CSRF cookie *is* present it is always verified, so a client that primes one
+ * gets the stricter check for free.
  */
 export function assertCsrf(request: Request, jar: CsrfCookieReader): void {
   if (isSafeMethod(request.method)) return;
 
   if (request.headers.get('authorization')) return;
+
+  const cookieToken = jar.get(CSRF_COOKIE_NAME)?.value;
+  const hasSession = jar.get(SESSION_COOKIE_NAME) !== undefined;
+
+  // Anonymous bootstrap: no ambient authority to abuse, and no token to compare.
+  if (!hasSession && !cookieToken) return;
 
   const url = new URL(request.url);
   const allowedOrigins = new Set(getEnv().CORS_ORIGINS);
@@ -82,11 +100,10 @@ export function assertCsrf(request: Request, jar: CsrfCookieReader): void {
   // Sec-Fetch-Site is present in all modern browsers; when it says cross-site we
   // reject even if Origin was omitted.
   const fetchSite = request.headers.get('sec-fetch-site');
-  if (fetchSite === 'cross-site' || fetchSite === 'none') {
-    if (origin) throw AppError.forbidden('Cross-site request rejected');
+  if ((fetchSite === 'cross-site' || fetchSite === 'none') && origin) {
+    throw AppError.forbidden('Cross-site request rejected');
   }
 
-  const cookieToken = jar.get(CSRF_COOKIE_NAME)?.value;
   const headerToken = request.headers.get(CSRF_HEADER_NAME);
 
   if (!cookieToken || !headerToken || !safeEqual(cookieToken, headerToken)) {

@@ -13,21 +13,49 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–2 are complete, verified and committed. The table below is the honest state of the
+Phases 0–3 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 0 | Repository audit + architecture | **Done** — [docs/INVESTIO_ARCHITECTURE.md](docs/INVESTIO_ARCHITECTURE.md) |
 | 1 | Scaffold, schema, migrations, logging, health | **Done** — 58 tables, verified |
-| 2 | Authentication, sessions, RBAC | **Done** — 46 tests passing |
-| 3 | Profile, projects, skills | Not started |
-| 4 | Evidence + verification | Not started (schema + services exist) |
+| 2 | Authentication, sessions, RBAC | **Done** |
+| 3 | Profile, projects, skills, milestones | **Done** — 19 live endpoints |
+| 4 | Evidence + verification | Not started (schema exists) |
 | 5 | AI Twin | Not started (schema exists) |
 | 6 | Human Potential Engine | Not started (schema exists) |
 | 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
-`npm run verify` is the gate that must pass before any phase is called done.
+`npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
+called done. **Currently: 170 tests passing, 0 lint errors, 0 type errors, build green.**
+
+---
+
+## What works today
+
+| Area | Endpoints |
+| --- | --- |
+| Health | `GET /api/health` |
+| Auth | `POST /api/auth/register\|login\|logout`, `GET /api/auth/session` |
+| Profile | `GET\|PATCH /api/profiles`, `GET\|PUT /api/profiles/privacy`, `GET /api/profiles/:handle` |
+| Records | `/api/education`, `/api/experiences`, `/api/achievements`, `/api/goals` (+ `/:id` each) |
+| Skills | `GET\|POST /api/skills`, `GET\|POST /api/user-skills`, `PATCH\|DELETE /api/user-skills/:id` |
+| Projects | `GET\|POST /api/projects`, `GET\|PATCH\|DELETE /api/projects/:id` |
+| Milestones | `GET\|POST …/milestones`, `PATCH\|DELETE …/milestones/:milestoneId`, `POST …/milestones/reorder` |
+| Members | `GET\|POST …/members` |
+
+Four properties hold across all of it:
+
+1. **Derived values cannot be forged.** `profileCompletion`, `milestoneProgressPercent` and
+   `healthScore` are computed from real rows by `computeProjectHealth` / `computeProfileCompletion`
+   and are absent from every write schema.
+2. **Privacy is enforced by omission.** A hidden profile section is absent from the payload, not
+   merely unrendered.
+3. **Ownership is a separate check from capability**, so possessing `projects:write:own` never
+   grants access to somebody else's project.
+4. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
+   handler cannot opt out of.
 
 ---
 

@@ -1,5 +1,17 @@
 import { relations, sql } from 'drizzle-orm';
-import { boolean, check, date, index, integer, pgTable, text, timestamp, uuid, varchar } from 'drizzle-orm/pg-core';
+import {
+  boolean,
+  check,
+  date,
+  index,
+  integer,
+  numeric,
+  pgTable,
+  text,
+  timestamp,
+  uuid,
+  varchar,
+} from 'drizzle-orm/pg-core';
 
 import {
   achievementTypeEnum,
@@ -39,7 +51,13 @@ export const education = pgTable(
     fieldOfStudy: varchar('field_of_study', { length: 160 }),
     startDate: date('start_date'),
     endDate: date('end_date'),
-    gradeValue: integer('grade_value'),
+    /**
+     * Academic grade. `numeric`, not `integer`, because the most common grading scale
+     * in the world is a CGPA with decimals (8.4/10) — an integer column would make the
+     * single most-reported academic value unstorable. Held as a ratio against
+     * `grade_scale` and treated downstream as one weak, saturating signal.
+     */
+    gradeValue: numeric('grade_value', { precision: 6, scale: 2 }),
     gradeScale: integer('grade_scale'),
     description: text('description'),
     /** Link to an uploaded marksheet — drives DOCUMENT_VERIFIED status. */

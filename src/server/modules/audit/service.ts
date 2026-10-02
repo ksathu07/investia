@@ -33,6 +33,7 @@ export const AUDIT_ACTIONS = {
   PROFILE_UPDATED: 'profile.updated',
   SKILL_CLAIM_CREATED: 'skill.claim.created',
   SKILL_CLAIM_UPDATED: 'skill.claim.updated',
+  SKILL_PROPOSED: 'skill.proposed',
   PROJECT_CREATED: 'project.created',
   PROJECT_UPDATED: 'project.updated',
   PROJECT_DELETED: 'project.deleted',

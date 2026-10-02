@@ -32,6 +32,9 @@ export function sessionCookieNameForEnv(): string {
   return sessionCookieName();
 }
 
+/** Default session cookie name, used by the CSRF check to detect ambient authority. */
+export const SESSION_COOKIE_NAME = 'investio_session';
+
 export function csrfCookieName(): string {
   return CSRF_COOKIE_NAME;
 }

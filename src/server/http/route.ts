@@ -1,6 +1,6 @@
 import { cookies } from 'next/headers';
 import { type NextResponse } from 'next/server';
-import type { ZodType } from 'zod';
+import type { z, ZodType } from 'zod';
 import { getDb } from '../db/client';
 import type { AuthContext } from '../auth/policy';
 import { assertCan } from '../auth/policy';
@@ -41,18 +41,6 @@ export interface RouteArgs<TParams> {
   db: Awaited<ReturnType<typeof getDb>>;
 }
 
-export interface RouteOptions {
-  params?: ZodType;
-  /** Require an authenticated session. */
-  auth?: boolean | CapabilityGate;
-  /** Rate-limit class. Defaults are chosen from the method. */
-  rateLimit?: RateLimitClass;
-  /** Skip CSRF for endpoints that cannot be CSRF'd (e.g. webhook signature auth). */
-  skipCsrf?: boolean;
-  /** Human name for logs and audit. */
-  operationId?: string;
-}
-
 export interface CapabilityGate {
   capability: Parameters<typeof assertCan>[1];
 }
@@ -78,9 +66,40 @@ export interface DefinedRoute {
   operationId: string;
 }
 
-export function defineRoute<TParams = Record<string, never>>(
+/**
+ * Default params type for routes with no dynamic segments.
+ *
+ * Routes WITH dynamic segments pass a `params` Zod schema, which both validates the
+ * path (rejecting a non-UUID id before it reaches the database) and gives the handler
+ * an exactly-typed, non-optional params object.
+ */
+type DefaultParams = Record<string, never>;
+
+export interface BaseRouteOptions {
+  /** Require an authenticated session. */
+  auth?: boolean | CapabilityGate;
+  /** Rate-limit class. Defaults are chosen from the method. */
+  rateLimit?: RateLimitClass;
+  /** Skip CSRF for endpoints that cannot be CSRF'd (e.g. webhook signature auth). */
+  skipCsrf?: boolean;
+  /** Human name for logs and audit. */
+  operationId?: string;
+}
+
+export type RouteOptions = BaseRouteOptions & { params?: undefined };
+
+/** Infers the params type from the schema, so `params.id` is `string`, not `string | undefined`. */
+export function defineRoute<TParams extends ZodType>(
+  options: BaseRouteOptions & { params: TParams },
+  handler: RouteHandler<z.output<TParams>, NextResponse>,
+): DefinedRoute;
+export function defineRoute(
   options: RouteOptions,
-  handler: RouteHandler<TParams, NextResponse>,
+  handler: RouteHandler<DefaultParams, NextResponse>,
+): DefinedRoute;
+export function defineRoute(
+  options: RouteOptions,
+  handler: RouteHandler<DefaultParams, NextResponse>,
 ): DefinedRoute {
   const operationId = options.operationId ?? 'route';
 
@@ -129,17 +148,27 @@ export function defineRoute<TParams = Record<string, never>>(
       }
 
       // ---- 5. params ----------------------------------------------------------
-      const params = (
-        options.params
-          ? options.params.parse({ ...(rawParams as object) })
-          : (rawParams ?? {})
-      ) as TParams;
+      // Validated by the route's Zod schema when it has one, which rejects a
+      // malformed id before it can reach a database query. A ZodError is converted
+      // here because an uncaught parse error would otherwise be mapped to a 500,
+      // telling the client "we broke" when the truth is "you sent something invalid".
+      const schema = (options as { params?: ZodType }).params;
+      let params: unknown;
+      if (schema) {
+        const parsed = schema.safeParse({ ...(rawParams as object) });
+        if (!parsed.success) {
+          throw AppError.validation('Invalid path parameters', parsed.error.issues);
+        }
+        params = parsed.data;
+      } else {
+        params = rawParams ?? {};
+      }
 
       // ---- 6. handler ---------------------------------------------------------
       const db = await getDb();
       const response = await handler({
         request,
-        params,
+        params: params as DefaultParams,
         url: new URL(request.url),
         requestId,
         auth: auth as AuthContext,
@@ -184,15 +213,19 @@ export type RouteContext<TParams = Record<string, string>> = { params: Promise<T
 /**
  * Build the `(request, context)` pair Next.js expects from our defined route.
  *
- * Next.js delivers route params as a promise; our routes validate them inside the
- * pipeline, so this adapter only needs to await and forward.
+ * Next.js delivers route params as a promise. `params` is always a record here —
+ * empty when the route has no dynamic segments — so handlers can read
+ * `params.id` without a null check that would only ever be a type-level fiction.
  */
-export function handlerFor<TParams = Record<string, string>>(route: DefinedRoute) {
-  return async (
-    request: Request,
-    context: RouteContext<TParams> | undefined,
-  ): Promise<NextResponse> => {
-    const params: unknown = context ? await context.params : {};
+export function handlerFor(
+  route: DefinedRoute,
+  defaultParams: Record<string, string> = {},
+): (
+  request: Request,
+  context?: { params: Promise<Record<string, string>> },
+) => Promise<NextResponse> {
+  return async (request, context) => {
+    const params: Record<string, string> = context ? await context.params : defaultParams;
     return route(request, params);
   };
 }

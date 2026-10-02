@@ -8,6 +8,13 @@
       "when": 1790956165255,
       "tag": "0000_cultured_lilandra",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1790962455822,
+      "tag": "0001_peaceful_grandmaster",
+      "breakpoints": true
     }
   ]
 }

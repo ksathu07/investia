@@ -1,10 +1,11 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–2 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–3 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
 > - Phase 2 (authentication + RBAC) → §4, §9, §17.2
+> - Phase 3 (profile, skills, projects, milestones) → §17.3
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -619,14 +620,42 @@ built and executed.
 | API surface | `/api/health`, `/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/session` |
 | Tests | **46 passing** (16 password/crypto unit, 30 auth + RBAC integration against real Postgres) |
 
-### 17.3 Not yet built
+### 17.3 Phase 3 — Delivered
 
-Phases 3–14. The **schema** for profile, projects, skills, evidence, verification, AI twin, potential
-assessments, mentorship, opportunities, support, notifications, messaging, documents, admin and ops
-exists and is migrated — but **the services, routes and UI do not exist**. Nothing is stubbed or
-faked; those routes are simply not there.
+| Item | Verified result |
+| --- | --- |
+| Profile | Partial update where `undefined` = no change and `null` = clear; control characters stripped; `profileCompletion` **derived** with a 17-item weighted breakdown and "next steps" |
+| Privacy | Per-section matrix, 11 sections, `CONTACT` private by default, missing row = default (never "visible"); owner and admin always see everything; `CONNECTIONS` resolves to nobody until a connections graph exists |
+| Public profile | Built **section by section** — a hidden section is absent from the payload, not merely unrendered. Contact details are not part of the public read model at all |
+| Skills | Curated taxonomy (read public, propose creates `isApproved: false`); user claims always start `SELF_REPORTED`; `level` is never auto-raised |
+| Derived evidence counts | Recomputed from real rows (owned **or** member projects, assessments, certifications) after every mutation — never incremented |
+| Projects | Create/update/delete with slug derivation and collision suffixes; technologies linked to taxonomy skills only (unknown names stay as text, never invented as skills) |
+| Milestones | Explicit transition map, per-status progress ranges, timestamp management, two-pass reorder respecting the unique-order constraint |
+| Project health | Order-weighted progress, `NOT_STARTED` distinct from `AT_RISK`, named blocking/stalled/overdue milestones, and a concrete next action derived from the plan |
+| Completion rules | A project cannot be marked `COMPLETED` while milestones are unfinished |
+| Route pipeline | Params schemas give **both** runtime UUID/handle validation and exactly-typed handlers; Zod errors map to `422`, never `500` |
+| CSRF | Enforced whenever a session cookie is present; anonymous bootstrap is exempt because it carries no ambient authority to abuse |
+| Tests | **170 passing** — 31 unit (state machine, health), 63 integration (auth, profile, projects), 30 API (pipeline, CSRF, validation, RBAC) |
+| Endpoints | 19 live routes |
 
-### 17.4 Next action — Phase 3
+**Bugs found by the tests during this phase and fixed** — each was a real defect, not a test artefact:
 
-Profile, privacy, skills, projects and milestones: schemas → services → routes, with the
-`recomputeProjectHealth` derivation that keeps progress metrics honest.
+| Bug | Impact |
+| --- | --- |
+| Slug lookup sent a non-UUID to a `uuid` column | `GET /api/projects/<slug>` returned `500` instead of resolving |
+| `education.grade_value` was `integer` | CGPA values like `8.4` — the most common academic scale — were unstorable |
+| Project owners are also members | Skill evidence was double-counted, inflating evidence strength |
+| Adding a project member did not refresh evidence | A new contributor's skill counts stayed stale |
+| Params Zod error mapped to `500` | Client was told "we broke" when the truth was "you sent something invalid" |
+| Brand-new project reported `ON_TRACK` | Discouraging and wrong; caused by reading a creation timestamp as activity |
+| CSRF blocked anonymous login | A user who had not called `/api/auth/session` could not log in at all |
+
+### 17.4 Not yet built
+
+Phases 4–14. The **schema** for evidence, verification, AI twin, potential assessments, mentorship, opportunities, support, notifications, messaging, documents, admin and ops exists and is migrated — but the **services, routes and UI do not**. Nothing is stubbed or faked; those routes are absent.
+
+### 17.5 Next action — Phase 4
+
+Evidence store and verification trust layer: `evidence` creation with subject validation,
+`verification_records` as an append-only ledger, trust-ladder derivation
+(`highest APPROVED, non-revoked record`), submissions, admin decisions, and revocation.

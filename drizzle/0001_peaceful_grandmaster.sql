@@ -1,0 +1,1 @@
+ALTER TABLE "education" ALTER COLUMN "grade_value" SET DATA TYPE numeric(6, 2);

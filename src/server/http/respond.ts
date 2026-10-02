@@ -101,8 +101,8 @@ export function dataResponse<T>(data: T, status = 200, requestId?: string): Next
   });
 }
 
-export function createdResponse<T>(data: T, requestId?: string): NextResponse<T> {
-  return dataResponse(data, 201, requestId);
+export function createdResponse<T>(data: T, status = 201, requestId?: string): NextResponse<T> {
+  return dataResponse(data, status, requestId);
 }
 
 export function noContentResponse(requestId?: string): NextResponse<null> {

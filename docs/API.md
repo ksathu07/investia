@@ -3,9 +3,10 @@
 REST over JSON under `/api`. Handlers are thin adapters: **validate → authorize → service → map**.
 No business rule lives in a route file.
 
-> **Implementation status:** only the authentication and health modules exist today. The endpoint
-> table marks what is live versus planned. Nothing listed as planned is exposed yet — there are no
-> placeholder handlers.
+> **Implementation status:** the authentication, profile, skills, projects and milestone modules are
+> live. Evidence, verification, AI twin, potential, mentorship, opportunities, support,
+> notifications, documents, search, admin and messaging are **not implemented** — those routes do
+> not exist yet. Nothing listed as planned is stubbed.
 
 ---
 
@@ -64,10 +65,18 @@ correlated by `requestId`.
 
 ### CSRF
 
-Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated **only by the session cookie**
-must echo the `investio_csrf` cookie in the `X-CSRF-Token` header. Fetch the pair from
-`GET /api/auth/session`. Requests bearing an `Authorization` header are exempt — a browser cannot
-be tricked into sending a header it does not have.
+Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated **by the session cookie** must echo
+the `investio_csrf` cookie in the `X-CSRF-Token` header. Fetch the pair from
+`GET /api/auth/session`. Requests bearing an `Authorization` header are exempt — a browser cannot be
+tricked into sending a header it does not have.
+
+**Anonymous requests are exempt.** A register or login with no session cookie carries no ambient
+authority for an attacker to abuse — they cannot make the victim's browser submit the victim's own
+credentials. When a CSRF cookie *is* present it is always verified, so a client that primes one
+gets the stricter check for free.
+
+`Origin` must be the app's own origin or allow-listed, and `Sec-Fetch-Site: cross-site` is rejected
+on any authenticated mutation.
 
 ### Pagination
 
@@ -165,16 +174,100 @@ These are contract shapes agreed in [INVESTIO_ARCHITECTURE.md](INVESTIO_ARCHITEC
 **None are implemented yet.**
 
 ```
-/api/users                    /api/profiles            /api/skills
-/api/user-skills              /api/projects            /api/projects/:id/milestones
-/api/projects/:id/members     /api/projects/:id/evidence
-/api/learning                 /api/assessments         /api/education
-/api/experiences              /api/achievements        /api/goals
-/api/ai-twin                  /api/potential           /api/opportunities
-/api/mentors                  /api/verification        /api/support
-/api/notifications            /api/documents           /api/search
-/api/admin/*                  /api/messages
+/api/verification        /api/ai-twin              /api/potential
+/api/mentors             /api/opportunities        /api/support
+/api/notifications       /api/documents            /api/search
+/api/admin/*             /api/messages
 ```
+
+---
+
+## Profile, skills and projects
+
+### `GET|PATCH /api/profiles`
+
+The authenticated user's own profile. There is **no userId in the path or body** — ownership comes
+from the session, so there is no identifier here that can be tampered with to edit somebody else.
+
+`PATCH` is a true partial update: omitted fields are untouched, `null` clears a field.
+
+```jsonc
+// PATCH
+{ "headline": "Building ML triage tools", "bio": null, "interests": ["ai", "healthcare"] }
+
+// 200
+{ "data": { "profile": { … }, "completion": { "percent": 62, "nextSteps": [ … ] } } }
+```
+
+`verificationStatus` and `profileCompletion` are **absent from the schema**: sending them is a
+validation error, not a silently ignored field.
+
+### `GET /api/profiles/privacy` · `PUT /api/profiles/privacy`
+
+Per-section visibility: `PUBLIC | CONNECTIONS | PRIVATE`. `CONTACT` defaults to `PRIVATE`.
+A **missing row means "use the default"**, never "visible" — deleting a privacy row cannot expose a
+section. `CONNECTIONS` currently behaves as private for everyone but the owner, because there is no
+connections graph yet.
+
+### `GET /api/profiles/:handle`
+
+Public profile, filtered by the owner's privacy settings. The payload is assembled **section by
+section**; a hidden section is absent entirely rather than sent and hidden by the client.
+
+```jsonc
+{
+  "data": {
+    "handle": "…", "displayName": "…",
+    "visibleSections": ["IDENTITY", "PROJECTS", "SKILLS"],
+    "identity": { … }, "links": [ … ], "projects": [ … ], "skills": [ … ]
+  }
+}
+```
+
+Contact details are not part of the public read model at all — there is no email field to filter out.
+
+### `/api/education` · `/api/experiences` · `/api/achievements` · `/api/goals`
+
+Each exposes `GET|POST` at the collection and `GET|PATCH|DELETE` at `/:id`. All are scoped to the
+session user with no userId parameter anywhere. A row owned by somebody else returns `404`, not
+`403` — a `403` would confirm the record exists.
+
+Grades are stored as `numeric` (CGPA values like `8.4/10` must be representable) and are treated
+downstream as **one weak, saturating signal**, never as a proxy for potential.
+
+### `GET|POST /api/skills` · `/api/user-skills`
+
+`POST /api/skills` creates a **proposal** with `isApproved = false`; approval is an admin action, so
+an unmoderated taxonomy cannot corrupt the joins everything depends on.
+
+`POST /api/user-skills` creates a claim at `SELF_REPORTED`. `level` is user-declared and is never
+raised automatically. Evidence counts (projects / assessments / certifications) are recomputed from
+real rows after every mutation.
+
+### `GET|POST /api/projects` · `GET|PATCH|DELETE /api/projects/:id`
+
+`:id` accepts a UUID or a slug. Reads return the derived health payload alongside the row, so the
+progress figure on screen is the same figure the server computed.
+
+Writes require **ownership** (or admin). Membership is deliberately not enough: a contributor may add
+milestones, but only the owner can rewrite the project's evidence.
+
+Setting `status: "COMPLETED"` fails with `422` while any milestone is unfinished, and with `409` for
+an illegal transition (`IDEA → COMPLETED`).
+
+### Milestones
+
+| Endpoint | Notes |
+| --- | --- |
+| `GET …/milestones` | Returns milestones **plus** the recomputed health payload |
+| `POST …/milestones` | `orderIndex` defaults to the next free position |
+| `PATCH …/milestones/:milestoneId` | State machine + progress range enforced |
+| `DELETE …/milestones/:milestoneId` | |
+| `POST …/milestones/reorder` | Must list **every** milestone exactly once |
+
+Rejected transitions return `409` with the reason; a progress value inconsistent with the target
+status returns `422`. Both explain themselves, because the usual cause of a rejected update is a UI
+that does not explain the state machine.
 
 ---
 

@@ -1,0 +1,582 @@
+# INVESTIO — Architecture Assessment & Blueprint
+
+> Status: **PHASE 0 complete** (repository audit). Document written *before* any code.
+> Scope: architecture assessment of the existing repository, target architecture, database plan,
+> AI architecture, security plan, risks, and phased implementation plan.
+
+---
+
+## 1. Repository Audit (Phase 0)
+
+### 1.1 Contents of `D:\Projects\INVESTIA` at audit time
+
+| Path | Type | Notes |
+| --- | --- | --- |
+| `INVESTIA.pptx` | Binary (2.7 MB) | 8-slide pitch deck, slide XML + 21 embedded images. No code. |
+
+That is the **entire** repository. Verified by directory listing.
+
+### 1.2 Audit matrix
+
+| # | Question | Finding |
+| --- | --- | --- |
+| 1 | Existing framework | **None** |
+| 2 | Frontend architecture | **None** |
+| 3 | Backend architecture | **None** |
+| 4 | Database | **None** |
+| 5 | Authentication | **None** |
+| 6 | Existing API routes | **None** |
+| 7 | Existing AI integrations | **None** |
+| 8 | Environment variables | **None** |
+| 9 | Existing components | **None** |
+| 10 | Styling system | **None** |
+| 11 | Existing tests | **None** |
+| 12 | Deployment configuration | **None** |
+| 13 | Package manager | **None** (npm / pnpm both available on the machine) |
+| 14 | README / documentation | **None** (this file is the first) |
+
+Additional facts established during the audit:
+
+- Not a git repository (`git rev-parse` → not a repo). Git 2.53.0 is installed.
+- Node.js **v24.12.0**, npm **11.6.2**, pnpm **10.33.0** available.
+- Docker CLI 29.6.2 is installed but the **daemon is not running** (`dockerDesktopLinuxEngine` pipe missing).
+  → Local Postgres cannot be assumed available. See §5.3 for how this is solved without weakening the design.
+- npm registry reachable (`npm ping` → PONG).
+
+### 1.3 Conclusions
+
+1. **There is no working code to reuse.** The "do not rewrite working code" rule is therefore vacuous;
+   the correct action is a greenfield build that still respects reuse discipline going forward
+   (documented in ADR-0001).
+2. **The pitch deck is the only product input.** It is a visual/marketing artefact, not a specification.
+   The written requirements in the task brief are the authoritative specification.
+3. **Everything is missing.** No feature from the brief (A–X modules) exists.
+
+### 1.4 Risk if we do not sequence the work
+
+Generating the whole application in one pass produces untested, unverifiable code that cannot be
+claimed as "implemented". Therefore work is executed in the 15 phases defined in the brief, with a
+verification gate after each phase (typecheck → lint → tests → migration check → build).
+
+---
+
+## 2. Product Restatement (what we are actually building)
+
+**INVESTIO — "PEOPLE INVESTING IN PEOPLE."**
+
+A human-potential **intelligence and support-infrastructure** platform. The pipeline is fixed and
+every subsystem must serve it:
+
+```
+PERSON → EVIDENCE → HUMAN POTENTIAL INTELLIGENCE → PROJECTS / SKILLS / GROWTH
+       → VERIFICATION → MENTORSHIP / OPPORTUNITIES / CAPITAL → MEASIBLE PROGRESS
+```
+
+### 2.1 Non-negotiable product invariants (encoded as code, not just docs)
+
+| ID | Invariant | Where enforced |
+| --- | --- | --- |
+| INV-1 | No "success probability", no "X% chance of becoming Y", no guaranteed ROI | AI output validators (`src/lib/ai/guardrails.ts`) + prompt contracts + tests |
+| INV-2 | Every AI claim carries `confidence`, `evidence[]`, `uncertainty`, `explanation`, `limitations` | `EvidenceGroundedClaim` type — a Zod schema the LLM output must satisfy |
+| INV-3 | Academic grades are one weak signal among many, never a proxy for potential | Potential Engine weights (§7.4); CGPA capped at low weight |
+| INV-4 | AI never fabricates skills/employment/evidence | Evidence references are foreign keys; unresolved refs are stripped before persistence |
+| INV-5 | No unsupported high-stakes automated decisions | Human Potential output is advisory only; `isAdvisory` + no gating decisions |
+| INV-6 | Sensitive-trait inference is blocked | Guardrail denies protected-class attributes |
+| INV-7 | Financial instruments are NOT modelled as securities | Support/Capital is abstract; no legal promises; no ROI maths (§8) |
+| INV-8 | Demo data never mixes with production data | Demo rows carry `isDemo` + are only seeded under an explicit dev guard |
+| INV-9 | A button either works or states it is unavailable | No placeholder handlers in the UI codebase |
+| INV-10 | Never trust the client | Zod validation on every route handler, RBAC on every mutation |
+
+---
+
+## 3. Proposed Architecture
+
+### 3.1 Stack decision
+
+| Layer | Choice | Rationale |
+| --- | --- | --- |
+| Framework | **Next.js 16 (App Router) + React 19** | Single deployable unit: route handlers (`app/api/**`) + RSC/ISR UI. Industry default; SSR for dashboards keeps evidence data server-rendered. |
+| Language | **TypeScript, `strict: true`, `noUncheckedIndexedAccess`** | "Strong typing" requirement; the strict flags catch the majority of real bugs. |
+| Runtime | Node.js 22+/24 | Matches installed toolchain. |
+| DB | **PostgreSQL 15+** | Needed for `jsonb`, real enums, arrays, full-text search, `tsvector`, CTE/window functions used by the Potential Engine. SQLite would force us to fake all of these. |
+| ORM | **Drizzle ORM + drizzle-kit** | SQL-first (auditable migrations, no hidden runtime SQL), excellent TS inference, and — critically — it supports **PGlite** (embedded Postgres WASM) so tests and local dev run *identical code* against real Postgres semantics with **no Docker daemon**. |
+| Validation | **Zod 4** (single source of truth shared server/client) | Infer types from schemas; one schema validates API input and types the UI form. |
+| Auth | **Hand-rolled server-side sessions** (opaque token in `HttpOnly; Secure; SameSite=Lax` cookie; SHA-256 token hash stored in DB) + **scrypt** (Node built-in `crypto.scrypt`) for password hashing | Reasons documented in ADR-0002: Auth.js v5 is beta; hand-rolled sessions are auditable end-to-end, revocable, and CSRF-protectable. `scrypt` is memory-hard, in the Node core (no native build step), and OWASP-recommended. |
+| RBAC | Role **and** capability based (`Capability` union) | Roles are data (table), capabilities are code; new roles added later by mapping role→capabilities without touching route logic. |
+| AI | **Provider abstraction** — `DeepSeekProvider`, `NemotronProvider`, `OpenAIProvider`, `HeuristicProvider` (deterministic, no network) | Brief §25. `HeuristicProvider` keeps the whole product functional and testable offline; LLM providers enhance narrative quality. |
+| Styling | **Tailwind CSS v4** + design tokens in CSS variables | Fast, consistent, dark "intelligence terminal" theme; no component library that would fight the brand. |
+| Charts | **Recharts** | Real data only; every chart has an explicit empty state. |
+| Logging | **pino** (structured JSON) + `requestId` propagation | Brief §33. |
+| Tests | **Vitest** (unit + integration, real PGlite DB) + Testing Library (critical UI) | Brief §32. Integration tests hit real route handlers against a real Postgres. |
+| Rate limit | Pluggable: in-memory (dev) / Postgres-backed (prod) | No Redis dependency required to be correct. |
+| Package manager | **npm** (present, standard; lockfile committed) | pnpm available but npm avoids a second install path for reviewers. |
+
+### 3.2 Repository layout (clean architecture)
+
+```
+investio/
+├─ docs/                        ARCHITECTURE | DATABASE | API | AI_ARCHITECTURE | SECURITY | DEPLOYMENT | PRODUCT | adr/
+├─ drizzle/                     generated SQL migrations + meta
+├─ public/
+├─ scripts/                     migrate, seed:demo, verify, healthcheck
+├─ src/
+│  ├─ app/                      Next.js App Router (UI + route handlers)
+│  │  ├─ api/                   REST modules (§ API section)
+│  │  ├─ (marketing)/           landing page
+│  │  └─ (platform)/            authenticated app shell + role dashboards
+│  ├─ components/               presentational + smart components (no data fetching)
+│  ├─ server/                   ← backend core. Never imported by client components.
+│  │  ├─ db/                    schema.ts, client.ts, repositories/
+│  │  ├─ auth/                  password, session, rbac, guards
+│  │  ├─ modules/               one folder per business module (A–X); each owns
+│  │  │                         schemas.ts, service.ts, queries.ts, policy.ts
+│  │  ├─ ai/                    providers/, prompts/, guardrails/, telemetry.ts
+│  │  ├─ lib/                   errors, logger, ids, pagination, result
+│  │  └─ http/                  middleware pipeline: requestId, rateLimit, error, validation
+│  ├─ lib/                      isomorphic helpers (safe to import in UI)
+│  └─ types/
+└─ tests/{unit,integration,api,ui}
+```
+
+**Dependency rule (enforced by lint):** `src/app`, `src/components` may import `src/lib` and types, and may
+call `app/api` over HTTP or server actions. They may **not** import `src/server/**` directly. Business
+logic is only reachable through API routes, so authorization cannot be bypassed by a component.
+
+### 3.3 Module → server folder map (brief §4)
+
+`auth → modules/auth`, `profile → modules/profile`, `ai-twin → modules/ai-twin`,
+`potential → modules/potential`, `projects → modules/projects`, `skills → modules/skills`,
+`learning → modules/learning`, `growth → modules/growth`, `opportunities → modules/opportunities`,
+`mentors → modules/mentors`, `verification → modules/verification`, `support → modules/support`,
+`notifications → modules/notifications`, `documents → modules/documents`, `search → modules/search`,
+`admin → modules/admin`, `analytics → modules/analytics`, `recommendations → modules/recommendations`,
+`audit → modules/audit`, `messages → modules/messages`.
+
+Every module directory follows the same 5-file convention:
+
+```
+module/
+  schemas.ts   Zod input/output contracts (the API's only source of truth)
+  policy.ts    capability checks — "who may do this"
+  service.ts   business logic (pure-ish; takes a tx/db handle, no HTTP)
+  queries.ts   read models / aggregations for dashboards & charts
+  routes.ts    thin HTTP adapter: validate → authorise → call service → map result
+```
+
+`routes.ts` never contains business rules. `service.ts` never touches `Request`/`Response`.
+This is what makes the modules independently testable and prevents "giant files".
+
+---
+
+## 4. Roles, RBAC & Capability Model
+
+Roles are **data**; capabilities are **code**. `role_capabilities(role, capability)` is seeded, so a new
+role (e.g. `RECRUITER`) is a DB row + seed mapping, with zero route changes.
+
+| Role | Primary capabilities |
+| --- | --- |
+| `TALENT` | profile:write(own), project:*, skill:*, learning:*, goal:*, mentorship:request, document:upload, ai-twin:read(own), potential:read(own), support:create |
+| `INVESTOR` | support:contribute, portfolio:read(own), talent:discover, project:discover, verification:read, message:send |
+| `MENTOR` | mentor:manage(own), mentorship:respond, mentor-session:manage, mentor-feedback:create, project:review |
+| `ORGANIZATION` | org:manage(own), opportunity:create, opportunity:manage, verification:review(own-org), analytics:read(own-org) |
+| `ADMIN` | `*` (wildcard, explicit table row) + verification:review(global), moderation:*, user:suspend, audit:read, analytics:read(global) |
+
+Ownership rules are enforced separately from roles: `profile:update` requires
+`session.userId === resource.ownerId` **or** the required capability. Every mutation runs
+`assertCan(ctx, capability, resource)` in `policy.ts` — a single, testable choke point.
+
+---
+
+## 5. Database Plan
+
+### 5.1 Design rules
+
+1. **PostgreSQL as the only supported production engine.** Same DDL for dev/test via PGlite.
+2. `uuid` primary keys (`gen_random_uuid()`), `timestamptz` timestamps, `created_at`/`updated_at`
+   maintained by trigger-free explicit code (`$onUpdate`) to keep DDL diffs reviewable.
+3. **All FKs enforced**, `ON DELETE` chosen per relationship (cascade for owned children,
+   restrict for referenced history such as evidence).
+4. **Enums in Postgres** for closed state machines (verification status, support state, milestone
+   status). They are the single source of truth for state transitions (see §8.3).
+5. **Check constraints** for invariants that SQL can express (percentages 0–100, `ends_at > starts_at`,
+   milestone progress 0–100, non-negative money as `numeric(18,2)`).
+6. **Every list query has an index** that matches its access path; composite indexes are ordered
+   `WHERE-column equality → range/sort column`.
+7. **Soft state, not deletion**, for anything a user owns (`deleted_at`), so audit trails stay intact.
+8. **Partial indexes** for hot paths (`WHERE read_at IS NULL`, `WHERE status = 'PENDING'`).
+9. `search_vector` + GIN index for global search; trigram (`pg_trgm`) for fuzzy title/name matching.
+10. JSONB only for genuinely open-ended structures (AI outputs, raw extraction payloads, metric
+    snapshots). Anything queried or constrained gets real columns.
+
+### 5.2 Schema (52 tables, grouped; full DDL in `src/server/db/schema.ts`, docs in `docs/DATABASE.md`)
+
+**Identity & access (5)** — `users`, `roles`, `user_roles`, `sessions`, `email_verification_tokens`
+**Organisation (2)** — `organizations`, `organization_members`
+**Profile (7)** — `profiles`, `profile_links`, `profile_privacy`, `education`, `experiences`, `achievements`, `goals`
+**Skills (3)** — `skills`, `user_skills`, `project_skills`
+**Projects (5)** — `projects`, `project_members`, `project_milestones`, `project_metrics`, `project_tags`
+**Learning (3)** — `learning_activities`, `assessments`, `certifications`
+**Evidence & trust (3)** — `evidence`, `verification_records`, `reports`
+**AI (5)** — `ai_twins`, `ai_insights`, `potential_assessments`, `potential_dimension_scores`, `ai_runs`
+**Mentorship (5)** — `mentor_profiles`, `mentor_expertise`, `mentor_requests`, `mentor_sessions`, `mentor_feedback`
+**Opportunity (2)** — `opportunities`, `opportunity_matches`
+**Support / capital (4)** — `support_campaigns`, `support_milestones`, `support_contributions`, `support_disputes`
+**Communication (3)** — `notifications`, `notification_preferences`, `messages`, `message_threads`
+**Documents (2)** — `documents`, `document_extractions`
+**Ops (2)** — `audit_logs`, `rate_limit_buckets`
+(+ `job_runs` for async AI/document work → see §7.5)
+
+Key modelling decisions:
+
+- **`profiles` is 1:1 with `users`** and holds only presentation data. Credentials never touch it.
+- **`skills` is a global taxonomy** (`slug`, `category` = technical/soft/domain/language) so
+  cross-user aggregation and search are real joins, not JSON blobs. `user_skills` carries
+  `level` (1–5, self-declared), `verificationStatusId`, `yearsExperience`, `projectCount` (derived).
+- **`evidence` is polymorphic but constrained**: `subjectType` ∈ {USER_SKILL, PROJECT, MILESTONE,
+  EDUCATION, CERTIFICATION, ACHIEVEMENT, ASSESSMENT, DOCUMENT} + `subjectId`, plus
+  `verificationStatusId`, `sourceType`, `sourceRef`, `artifactUrl`, `capturedAt`.
+  Evidence never disappears when the claim is edited — it is retained for audit.
+- **`verification_records` is the trust ledger**: append-only, one row per review decision
+  (`status`, `method`, `reviewerId`, `notes`, `expiresAt`), so a claim's trust level is
+  "highest non-revoked record", never a mutable field someone can flip.
+- **`ai_twins` is a versioned snapshot**, not a mutable blob: `version`, `contextHash`, `summary`,
+  `structuredState` (jsonb), `generatedAt`, `supersededAt`. A twin is rebuilt from data + evidence,
+  so it can always be regenerated and diffed.
+- **`potential_assessments` stores the whole transparency payload**: per-dimension rows in
+  `potential_dimension_scores` (`score`, `confidence`, `evidenceCount`, `reasoning`, `limitations`,
+  `formula` — the exact contributions), plus `trajectory`, `strengths`, `gaps`, `nextActions`,
+  `evidenceSnapshotHash`. Auditable and diffable over time.
+- **`ai_runs` is the AI telemetry ledger**: provider, model, promptKey, promptVersion, tokens,
+  latencyMs, costUsd, status, errorCode, requestId. Feeds admin AI-activity + cost tracking.
+- **Support is abstract, never a security**: `support_campaigns.kind` ∈ {SPONSORSHIP, GRANT,
+  MILESTONE_SUPPORT, MENTORSHIP, IN_KIND, FINANCIAL_INVESTMENT_DISABLED}; contributions record
+  `amount`, `currency`, `provider`, `providerRef`, `state`. No return, share, equity or
+  ownership fields exist anywhere in the schema — a compliance guardrail in review.
+
+### 5.3 Local dev & test database without a Docker daemon
+
+`DB_DRIVER=pglite` (default for dev/test) runs embedded Postgres (WASM) through the same Drizzle
+schema and the same SQL. `DB_DRIVER=pg` uses `pg` against a real server (`DATABASE_URL`).
+Both paths execute identical queries, so tests validate production SQL.
+
+```bash
+npm run db:migrate        # applies drizzle migrations to the configured driver
+npm run db:seed:demo      # DEMO DATA, guarded: refuses unless NODE_ENV !== 'production'
+npm run db:verify         # asserts every migration applies from zero on an empty database
+```
+
+Production `docker-compose.yml` provides Postgres 16 with `pg_trgm`; `.env.example` documents
+`DATABASE_URL`.
+
+---
+
+## 6. API Architecture
+
+REST under `/api`, JSON in/out, Zod-validated. Handlers are thin
+(`validate → authorize → service → map`), so all logic is unit-testable.
+
+```
+/api/health                      GET   public  liveness + dependency checks
+/api/auth/register|login|logout|refresh|verify-email|forgot-password|session
+/api/users                       GET/PATCH   /api/users/:id
+/api/profiles                    GET/PATCH    (self)   /api/profiles/:handle  (public, privacy-filtered)
+/api/skills                      GET (taxonomy) POST (propose)
+/api/user-skills                 GET/POST/PATCH/DELETE
+/api/projects                    GET/POST     /api/projects/:id  PATCH/DELETE
+/api/projects/:id/members|milestones|metrics|evidence|skills
+/api/learning                    GET/POST     /api/learning/:id PATCH/DELETE  /api/assessments
+/api/education|experiences|achievements|goals|certifications
+/api/ai-twin                     GET (current) POST (rebuild) GET /:version  GET /diff?from=&to=
+/api/potential                   GET (latest) POST (recompute) GET /history
+/api/opportunities               GET/POST     /api/opportunities/:id  /api/opportunities/matches
+/api/mentors                     GET           /api/mentors/:id  /requests|sessions|feedback
+/api/verification                GET/PATCH     /api/verification/submissions  /api/verification/:id/decide (admin)
+/api/support                     GET/POST      /api/support/:id  /contributions  /milestones/:id/state  /disputes
+/api/notifications               GET           PATCH /:id/read  /read-all  /preferences
+/api/messages                    GET/POST      threads
+/api/documents                   POST (upload) GET /:id  /:id/extraction  POST /:id/apply (user-confirmed)
+/api/search                      GET  ?q=&types=&skills=&verifiedOnly=
+/api/admin/users|verification|reports|audit-logs|ai-runs|analytics|system-health
+```
+
+Conventions (documented in `docs/API.md`):
+
+- Success: resource object or `{ data, meta? }`; lists always `{ data, meta:{ total, page, pageSize } }`.
+- Errors: RFC-7807-ish `{ error: { code, message, details?, requestId } }` from one error mapper —
+  never a stack trace to the client.
+- Envelope `zod` schemas → typed handlers → no `any` crossing the network boundary.
+- Cursor pagination on volatile feeds, offset pagination on admin tables.
+- Idempotency-Key accepted on contribution/verification endpoints.
+- `Deprecation` + sunset headers are the norm for future breaking changes.
+
+---
+
+## 7. AI Architecture
+
+Detail lives in `docs/AI_ARCHITECTURE.md`; the summary that matters here:
+
+### 7.1 Provider abstraction (brief §25)
+
+```ts
+interface AIProvider {
+  readonly id: ProviderId
+  complete<T>(req: AIRequest, schema: ZodSchema<T>): Promise<AIResult<T>>  // structured, validated
+  capabilities(): { jsonMode: boolean; maxOutputTokens: number; supportsSystemRole: boolean }
+}
+```
+
+Implementations: `deepseek` (OpenAI-compatible), `nemotron` (NVIDIA NIM, OpenAI-compatible),
+`openai`, `heuristic` (**deterministic, offline, no API key**). Selected by `AI_PROVIDER` env;
+per-task overrides via `AI_TASK_MODEL_JSON` so cheap models do summarisation and strong models do
+reasoning. Secrets are read **server-side only**; no `NEXT_PUBLIC_` variable ever holds a key.
+
+### 7.2 The grounding pipeline (brief §6)
+
+```
+USER DATA → profile knowledge → EVIDENCE STORE → twin context (redacted + hashed) → LLM
+          → structured output → Zod validation → GROUNDING CHECK → persist + audit
+```
+
+The **grounding check** is the safety core: every `evidenceRef` the model returns must resolve to a
+real evidence row in the twin's context; unresolved refs are **stripped**, the claim's confidence is
+**downgraded**, and the run is flagged `ungrounded` in `ai_runs`. Claims that survive with zero
+evidence are rejected outright.
+
+### 7.3 Output contract (INV-2)
+
+Every insight is `EvidenceGroundedClaim`:
+
+```ts
+{
+  claim: string
+  dimension?: string
+  score?: number              // 0–100 on a named dimension, never a probability
+  confidence: 'low'|'medium'|'high'
+  evidence: { ref: string; label: string; detail?: string }[]
+  uncertainty: string
+  explanation: string
+  limitations: string[]
+  nextActions?: { title: string; rationale: string; effortHours?: number }[]
+}
+```
+
+### 7.4 Human Potential Engine (brief §7, §8)
+
+Dimensions (13): `technicalCapability`, `problemSolving`, `projectExecution`, `consistency`,
+`learningVelocity`, `curiosity`, `leadership`, `communication`, `adaptability`, `projectComplexity`,
+`initiative`, `collaboration`, `improvementOverTime`.
+
+- Scores are **deterministic, transparent and inspectable**: each dimension is a documented weighted sum of
+  measurable signals (e.g. `projectExecution` from completed-project ratio, milestone completion,
+  median milestone progress), and the response stores the exact contributions in `formula`.
+- **Confidence** is derived from evidence volume + recency + verification level, not invented.
+- **Academic signal is deliberately weak and non-linear**: CGPA/threshold contributes to a single
+  `academicSignal` input with a small weight and a documented saturation curve. §8's Person A vs Person B
+  scenario is encoded as a test: B (6 projects, high velocity, low CGPA) must out-rank A on
+  `problemSolving`/`learningVelocity` dimensions.
+- **Exceptional-talent detection = multi-pattern recognition**, not ranking: a `TalentPattern[]`
+  classification (e.g. `HIGH_EXECUTION_HIGH_VELOCITY`, `DEEP_SPECIALIST`, `RESILIENT_REBUILDER`,
+  `DOMINANT_TECHNICAL`, `LEADERSHIP_BUILDER`, `EMERGING_CROSS_DISCIPLINARY`) computed from the
+  dimension vector. Each pattern carries `matchedEvidence`, `counterEvidence` and `confidence`.
+- Output contains **no** composite "potential score" presented as a verdict; the UI shows the dimension
+  breakdown, the evidence, and the gaps. Advisory only (`isAdvisory: true`).
+
+### 7.5 Reliability, cost, safety controls
+
+- Prompt registry with `promptKey` + `promptVersion`; versions pinned in `ai_runs` for reproducibility.
+- Timeouts, exponential backoff with jitter, circuit-breaker per provider, token ceilings.
+- Every call metered: tokens in/out, latency, estimated cost, status → `ai_runs` + pino logs.
+- Hard guardrails applied to prompt and output: no fabricated entities (output refs must resolve),
+  no ROI/guarantee language (regex + validator `financialPromiseGuard`), no protected-class inference
+  (`protectedAttributeGuard`), no high-stakes automation (`isAdvisory` enforced).
+- Deterministic fallbacks: if a provider fails or is unconfigured, `HeuristicProvider` produces a valid,
+  evidence-grounded result and marks `degraded: true` — the product degrades, it never fabricates.
+- Long work (documents, potential recompute, notifications fan-out) goes through a `jobs` table with
+  retry/backoff so it survives restarts (no in-process-only queue).
+
+---
+
+## 8. Investment / Support System (compliance-first)
+
+### 8.1 Position
+
+INVESTIO models **support and milestone infrastructure**, not securities. Financial investment is
+explicitly `FINANCIAL_INVESTMENT_DISABLED` until a licensed provider + legal review exists.
+
+- `SupportKind`: `SPONSORSHIP`, `GRANT`, `MILESTONE_SUPPORT`, `MENTORSHIP`, `IN_KIND`, `ADVISORY`.
+- `Contribution` supports both **monetary** (`amount`,`currency`,`paymentProvider`,`providerRef`) and
+  **non-monetary** (in-kind hours/resources). Money is recorded as *received support*, never as an
+  investment with expected return.
+- **No** `equity`, `share`, `roi`, `dividend`, `valuation`, `ownership` columns anywhere. Enforced by
+  review rule + a schema test that greps for forbidden columns.
+
+### 8.2 Milestone-based release
+
+Support is released **against milestone completion**, not time. `support_milestones` carry
+`requiredEvidenceId` (a milestone must have real evidence before release is possible).
+
+### 8.3 State machine (single source of truth in `modules/support/state-machine.ts`)
+
+```
+SupportContribution: PENDING → APPROVED → RELEASED → COMPLETED
+                              ↘ DISPUTED → (APPROVED | COMPLETED)
+                              ↘ CANCELLED
+Milestone:           PLANNED → IN_PROGRESS → COMPLETE → VERIFIED
+                                       ↘ BLOCKED
+Dispute:             OPEN → UNDER_REVIEW → RESOLVED | REJECTED
+```
+
+Transitions are validated by a pure function with an explicit adjacency map; illegal transitions return
+`409 Conflict` and are covered by tests (brief §32 "milestone state transitions").
+
+### 8.4 Disclaimer enforcement
+
+`RiskDisclosure` component is mandatory in investor-facing surfaces; `financialPromiseGuard` blocks
+promissory copy in generated text.
+
+---
+
+## 9. Security Plan
+
+Detail in `docs/SECURITY.md`. Summary:
+
+| Concern | Control |
+| --- | --- |
+| Password storage | `scrypt` (N=2^15, r=8, p=1) + 16-byte random salt, constant-time compare; `passwordVersion` column for future migration to Argon2id |
+| Session | 32-byte random opaque token; DB stores only SHA-256 hash; `HttpOnly; Secure; SameSite=Lax; Path=/`; idle + absolute expiry; rotation on privilege change; global "revoke all" |
+| Session fixation | New session id on login and on password change |
+| CSRF | Double-submit cookie + `Origin`/`Sec-Fetch-Site` check on every unsafe method; API clients use `X-CSRF-Token` |
+| XSS | React escaping by default; no `dangerouslySetInnerHTML` in app code; strict CSP with nonces; sanitised rich text via allow-list |
+| SQL injection | Drizzle parameterised queries only; no string-built SQL; `sql.raw` forbidden in app code (lint rule) |
+| Authorisation | `assertCan()` in every service; object-level ownership checks; default deny |
+| Input validation | Zod at every boundary; body size caps; unknown-key rejection; strict enums |
+| Rate limiting | Per-route budgets on auth (login 5/15min), AI (cost-bound), uploads, search; Postgres bucket table in prod, memory in dev |
+| File uploads | Allow-list MIME + magic-byte sniffing, 10 MB cap, random storage names, non-executable store dir, virus-scan hook interface, never trust client filename |
+| Rate/abuse | Login lockout with exponential backoff; email verification required for sensitive actions |
+| Audit | Append-only `audit_logs` (actor, action, target, ip, ua, requestId, diff) for auth, verification, moderation, support state changes, admin actions |
+| Secrets | Env-only, validated at boot by Zod (`src/server/lib/env.ts`); `.env` gitignored; `.env.example` documented; no `NEXT_PUBLIC_` secrets; startup fails fast on missing/insecure prod secrets |
+| Privacy | Per-field visibility matrix (`profile_privacy`) + viewer-relative filtering in one place; email/phone never exposed by public profile routes |
+| Headers | HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `frame-ancestors 'none'` |
+| Errors | Stack traces and SQL never reach the client; every error carries a `requestId` for correlation |
+
+---
+
+## 10. Observability
+
+- Structured pino logs (`level`, `requestId`, `userId?`, `route`, `durationMs`, `status`, `event`).
+- `requestId` middleware → response header `x-request-id` → appears in DB rows and error payloads.
+- `/api/health` → `{ status, uptime, version, checks: { db, ai_provider_configured, storage } }`.
+- `/api/admin/system-health` → dependency detail + error rates (admin only).
+- Metrics source of truth = `ai_runs`, `audit_logs`, `rate_limit_buckets` and the request logger.
+
+---
+
+## 11. Environment Configuration
+
+See `.env.example` (fully documented, no secrets). Key variables:
+
+```
+NODE_ENV, DATABASE_URL, DB_DRIVER, DIRECT_URL, SESSION_COOKIE_NAME, AUTH_PEPPER,
+AI_PROVIDER, AI_API_KEY, AI_BASE_URL, AI_MODEL, AI_TASK_MODEL_JSON, AI_TIMEOUT_MS, AI_MAX_TOKENS,
+STORAGE_DRIVER, STORAGE_LOCAL_DIR, STORAGE_URL, STORAGE_KEY, MAX_UPLOAD_BYTES,
+RATE_LIMIT_*, LOG_LEVEL, CORS_ORIGINS, APP_URL
+```
+
+`src/server/lib/env.ts` validates the environment at boot with Zod: typed, documented, and it
+**throws at startup** if a production secret is missing/weak (no insecure fallbacks in prod).
+
+---
+
+## 12. Testing Strategy
+
+| Layer | Tool | Focus |
+| --- | --- | --- |
+| Unit | Vitest | Potential Engine maths, state machines, guardrails, password/session crypto, scoring, slug/normalisation |
+| Integration | Vitest + PGlite | Repositories, services, FK/constraint behaviour, cascades, transactions |
+| API | Vitest + route handlers + real DB | Full HTTP: auth, RBAC per role, 401/403 paths, malformed bodies, validation errors, pagination |
+| Security | Vitest | Unauthorized access, privilege escalation, IDOR (accessing another user's project), CSRF enforcement, rate limits, SQLi/XSS payloads |
+| AI | Vitest | Hallucination: fabricated refs stripped, missing evidence rejected, guardrails block ROI/protected traits, schema-invalid output rejected, degraded fallback correctness |
+| UI | Testing Library + jsdom | Critical flows: login, empty states, evidence rendering, role-based nav |
+
+Gate after every phase: `npm run typecheck && npm run lint && npm test && npm run build`.
+
+---
+
+## 13. UI / UX Direction
+
+- **Brand**: dark, dense, precise "intelligence terminal" aesthetic; restrained accent; monospace for
+  numeric/evidence data. Premium, minimal, information-dense, trustworthy, responsive, accessible.
+- **Navigation**: Dashboard · Discover · Projects · Mentors · Opportunities · AI Twin · Growth · Support ·
+  Messages · Profile (role-aware; ADMIN adds Admin).
+- **Charts**: Skill Growth, Learning Velocity, Project Progress, Evidence Strength, Goal Progress,
+  Activity, Growth Timeline — **all from real DB aggregations**, each with a designed empty state
+  (no decorative fake data, per brief §30).
+- **Evidence-first UX**: every score is adjacent to the evidence list that produced it and the
+  confidence badge. "Show why" is a first-class interaction, not a tooltip.
+- **Accessibility**: WCAG 2.1 AA contrast, full keyboard navigation, focus rings, `aria-live` for async
+  updates, semantic landmarks, respects `prefers-reduced-motion`.
+
+---
+
+## 14. Technical Risks & Mitigations
+
+| # | Risk | Impact | Mitigation |
+| --- | --- | --- | --- |
+| R1 | AI fabricates evidence/claims | Trust & legal exposure | Structured schema + evidence-ref resolution check + strip/downgrade + validator guardrails + adversarial tests |
+| R2 | Potential engine seen as "predicting futures" | Reputational/regulatory | No probabilities or composite verdicts; dimension+evidence+confidence+limitations; advisory flag; documented transparency |
+| R3 | Financial flows construed as securities | Legal | Abstract support model, `FINANCIAL_INVESTMENT_DISABLED`, no ownership/return fields, milestone release, mandatory risk disclosure, schema guard test |
+| R4 | Sensitive-trait inference from profile data | Ethical/legal | Protected-attribute guard, field allow-list, no inference fields in schema |
+| R5 | Scaling JSONB-heavy AI data | Cost/latency | Indexed queryable columns; AI payloads split out of hot tables; retention policy |
+| R6 | No local Docker daemon | Dev velocity | PGlite for dev/test, identical DDL/SQL; `docker-compose.yml` for production parity |
+| R7 | Next.js/React churn | Build breakage | Pinned versions + `npm ci` + verified `next build` each phase |
+| R8 | N+1 queries in dashboards | Latency | Drizzle relations + explicit `select` projections + `queries.ts` aggregations + `EXPLAIN` on hot paths |
+| R9 | Upload abuse / malicious files | Security | Allow-list + magic bytes + size caps + non-executable storage + scan hook |
+| R10 | Session theft / fixation | Account takeover | Opaque hashed tokens, rotation, `HttpOnly`+`Secure`, CSRF double-submit, absolute + idle expiry |
+| R11 | Prompt injection via user CV text | AI safety | Untrusted input delimiters, context allow-list, output schema validation, evidence resolution — model output is never trusted |
+| R12 | Email verification absent in MVP | Abuse | Token table + pluggable email transport (console in dev); verification gates verification claims |
+| R13 | Demo data leaking to production | Integrity | Seed refuses to run when `NODE_ENV=production` or `ALLOW_DEMO_SEED!==true`; demo rows flagged `isDemo` and filtered in search/admin |
+
+---
+
+## 15. Implementation Phases
+
+Each phase ends with the verification gate (§12) and a documentation update.
+
+| Phase | Scope | Exit criteria |
+| --- | --- | --- |
+| **0** ✅ | Repository audit, this document | Architecture documented before code |
+| **1** | Project scaffold, toolchain (TS strict, lint, Vitest), full DB schema, migrations, env validation, structured logging, `/api/health`, `docs/DATABASE.md` | `db:migrate` + `db:verify` pass from zero; build green |
+| **2** | Auth (register/login/logout/refresh/verify), sessions, RBAC, capabilities, guards, rate limit, audit log | Auth + role tests pass, incl. 401/403/IDOR |
+| **3** | Profile, privacy, education, experience, achievements, goals, skills taxonomy, projects, members, milestones, metrics | Profile/project/milestone CRUD tests pass |
+| **4** | Evidence store, verification records, submissions, admin review, reports/moderation | Verification state-machine tests pass |
+| **5** | AI Twin: context builder, provider abstraction, prompts, grounding check, versioning, diff | Grounding + hallucination tests pass |
+| **6** | Human Potential Engine, patterns, transparency payload, history/diff | Engine unit tests incl. Person A/B scenario pass |
+| **7** | Learning activities, assessments, certifications, learning velocity, growth tracking | Velocity/gap computations tested |
+| **8** | Mentor profiles/expertise/requests/sessions/feedback/reputation; opportunities + explainable matching | Matching explains "why" from evidence; tested |
+| **9** | Support campaigns, milestones, contributions, state machine, disputes, risk disclosure | State-transition + double-spend/race tests pass |
+| **10** | Dashboards (all four roles), charts from real data, empty states, landing page | UI tests + build green |
+| **11** | Admin panel: users, verification queue, moderation, AI activity, system health, audit logs, analytics | Admin RBAC tests pass |
+| **12** | Notifications (jobs table, preferences), messaging | Delivery + preference tests pass |
+| **13** | Test sweep, security hardening, CSP/headers, accessibility, docs | Full suite green; security checklist complete |
+| **14** | Deployment (Dockerfile, compose, CI), seed system, final documentation | Deployable artifact + `docs/DEPLOYMENT.md` |
+
+---
+
+## 16. Architecture Decision Records
+
+Recorded in `docs/adr/`:
+
+- **ADR-0001** Greenfield build (audit proved no reusable code).
+- **ADR-0002** Hand-rolled session auth over Auth.js v5 (beta risk); scrypt over Argon2id (no native build).
+- **ADR-0003** Drizzle over Prisma (SQL auditable; PGlite for identical dev/test Postgres).
+- **ADR-0004** PGlite for dev/test because no Docker daemon is available.
+- **ADR-0005** Provider-agnostic AI layer with deterministic `HeuristicProvider` fallback.
+- **ADR-0006** Support/capital modelled abstractly; financial investment disabled by default.
+- **ADR-0007** Capabilities (not hard-coded role strings) drive authorization.
+
+---
+
+## 17. Current State
+
+**Phase 0 complete.** Phase 1 (scaffold + database) is the next action.
+Nothing in the brief's Definition of Done is implemented yet; this document does not claim otherwise.

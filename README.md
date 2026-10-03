@@ -22,13 +22,13 @@ repository — nothing is claimed that is not built and tested.
 | 1 | Scaffold, schema, migrations, logging, health | **Done** — 58 tables, verified |
 | 2 | Authentication, sessions, RBAC | **Done** |
 | 3 | Profile, projects, skills, milestones | **Done** — 19 live endpoints |
-| 4 | Evidence + verification | Not started (schema exists) |
+| 4 | Evidence + verification trust layer | **Done** - append-only ledger, revocation |
 | 5 | AI Twin | Not started (schema exists) |
 | 6 | Human Potential Engine | Not started (schema exists) |
 | 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 170 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 216 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -54,7 +54,10 @@ Four properties hold across all of it:
    merely unrendered.
 3. **Ownership is a separate check from capability**, so possessing `projects:write:own` never
    grants access to somebody else's project.
-4. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
+4. **Trust is derived, never assigned.** A claim's verification level is the highest APPROVED,
+   non-revoked, non-expired decision on an append-only ledger. Nobody - including an admin and
+   including the claimant - can set it directly, and revoking an approval lowers it automatically.
+5. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
    handler cannot opt out of.
 
 ---

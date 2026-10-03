@@ -100,24 +100,27 @@ export const evidence = pgTable(
 /* -------------------------------------------------------------------------- */
 
 /**
- * Append-only. A claim's trust level is derived as "the highest APPROVED record
- * that has not been revoked", never by mutating a status field — so the history
- * of who verified what, when and how is always recoverable.
+ * Append-only trust ledger.
+ *
+ * `subjectType` + `subjectId` identify the claim directly, and `evidenceId` is a
+ * nullable link to the artefact that was checked. Keeping both (rather than reaching
+ * the subject through evidence) means a decision survives even when the artefact is
+ * deleted, and the ledger can be queried by claim without a join.
  */
 export const verificationRecords = pgTable(
   'verification_records',
   {
     id: uuid('id').primaryKey().defaultRandom(),
-    evidenceId: uuid('evidence_id')
-      .notNull()
-      .references(() => evidence.id, { onDelete: 'cascade' }),
+    subjectType: evidenceSubjectTypeEnum('subject_type').notNull(),
+    subjectId: uuid('subject_id').notNull(),
+    evidenceId: uuid('evidence_id').references(() => evidence.id, { onDelete: 'set null' }),
 
     method: verificationMethodEnum('method').notNull(),
     decision: verificationDecisionEnum('decision').notNull(),
     resultingStatus: verificationStatusEnum('resulting_status').notNull(),
 
     reviewerId: uuid('reviewer_id').references(() => users.id, { onDelete: 'set null' }),
-    /** Authority for the decision: ADMIN, mentor, or organization id. */
+    /** Authority for the decision: an org membership, not just a user. */
     reviewerOrganizationId: uuid('reviewer_organization_id'),
     notes: text('notes'),
     /** Redacted reference to what was checked (document id, source URL, ...). */
@@ -131,12 +134,78 @@ export const verificationRecords = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index('verification_records_evidence_idx').on(table.evidenceId, table.decidedAt),
+    index('verification_records_subject_idx').on(table.subjectType, table.subjectId, table.decidedAt),
+    index('verification_records_evidence_idx').on(table.evidenceId),
     index('verification_records_reviewer_idx').on(table.reviewerId, table.decidedAt),
-    index('verification_records_pending_idx')
-      .on(table.decision, table.decidedAt)
-      .where(sql`${table.decision} = 'NEEDS_INFO'`),
     index('verification_records_review_queue_idx').on(table.decidedAt),
+    index('verification_records_needs_info_idx')
+      .on(table.decidedAt)
+      .where(sql`${table.decision} = 'NEEDS_INFO'`),
+    index('verification_records_active_idx')
+      .on(table.subjectType, table.subjectId)
+      .where(sql`${table.revokedAt} is null`),
+  ],
+);
+
+/* -------------------------------------------------------------------------- */
+/* verification submissions                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The review queue.
+ *
+ * A submission is a request to raise a claim's trust level. It is deliberately a
+ * separate table rather than a flag on `evidence`: a queue needs an explicit state,
+ * an assignee, a requested verification method and a decision trail, and overloading
+ * `evidence` with workflow state would conflate "what proves this" with "who is
+ * looking at it".
+ *
+ * The authoritative trust level still lives in `verification_records`. This table is
+ * the workflow around it, never the source of truth.
+ */
+export const verificationSubmissions = pgTable(
+  'verification_submissions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    subjectType: evidenceSubjectTypeEnum('subject_type').notNull(),
+    subjectId: uuid('subject_id').notNull(),
+
+    /** The evidence offered in support of this claim. */
+    evidenceId: uuid('evidence_id').references(() => evidence.id, { onDelete: 'set null' }),
+    documentId: uuid('document_id'),
+
+    requestedMethod: verificationMethodEnum('requested_method').notNull().default('DOCUMENT'),
+    status: varchar('status', { length: 24 }).notNull().default('PENDING'),
+
+    /** What the claimant asserts, in their own words. */
+    note: text('note'),
+    requestedAt: timestamp('requested_at', { withTimezone: true }).notNull().defaultNow(),
+
+    assignedTo: uuid('assigned_to').references(() => users.id, { onDelete: 'set null' }),
+    reviewNote: text('review_note'),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    decidedBy: uuid('decided_by').references(() => users.id, { onDelete: 'set null' }),
+
+    isDemo: boolean('is_demo').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('verification_submissions_user_idx').on(table.userId, table.createdAt),
+    index('verification_submissions_queue_idx').on(table.status, table.requestedAt),
+    index('verification_submissions_subject_idx').on(table.subjectType, table.subjectId),
+    index('verification_submissions_assigned_idx').on(table.assignedTo, table.status),
+    check(
+      'verification_submissions_status',
+      sql`${table.status} in ('PENDING','IN_REVIEW','APPROVED','REJECTED','NEEDS_INFO','WITHDRAWN')`,
+    ),
+    check(
+      'verification_submissions_decided_has_date',
+      sql`${table.status} not in ('APPROVED','REJECTED','NEEDS_INFO') or ${table.decidedAt} is not null`,
+    ),
   ],
 );
 
@@ -207,13 +276,27 @@ export const moderationActions = pgTable(
 /* relations                                                                   */
 /* -------------------------------------------------------------------------- */
 
+export const verificationSubmissionsRelations = relations(
+  verificationSubmissions,
+  ({ one, many }) => ({
+    claimant: one(users, { fields: [verificationSubmissions.userId], references: [users.id] }),
+    reviewer: one(users, { fields: [verificationSubmissions.decidedBy], references: [users.id] }),
+    assignee: one(users, { fields: [verificationSubmissions.assignedTo], references: [users.id] }),
+    evidence: one(evidence, {
+      fields: [verificationSubmissions.evidenceId],
+      references: [evidence.id],
+    }),
+    records: many(verificationRecords),
+  }),
+);
+
 export const evidenceRelations = relations(evidence, ({ one, many }) => ({
   user: one(users, { fields: [evidence.userId], references: [users.id] }),
   verificationRecords: many(verificationRecords),
 }));
 
 export const verificationRecordsRelations = relations(verificationRecords, ({ one }) => ({
-  evidence: one(evidence, {
+  artefact: one(evidence, {
     fields: [verificationRecords.evidenceId],
     references: [evidence.id],
   }),
@@ -231,6 +314,7 @@ export const moderationActionsRelations = relations(moderationActions, ({ one })
 
 export type EvidenceRow = typeof evidence.$inferSelect;
 export type VerificationRecordRow = typeof verificationRecords.$inferSelect;
+export type VerificationSubmissionRow = typeof verificationSubmissions.$inferSelect;
 export type ReportRow = typeof reports.$inferSelect;
 
 /** Polymorphic anchors supported by the evidence store. */

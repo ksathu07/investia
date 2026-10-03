@@ -1,11 +1,12 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–3 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–4 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
 > - Phase 2 (authentication + RBAC) → §4, §9, §17.2
 > - Phase 3 (profile, skills, projects, milestones) → §17.3
+> - Phase 4 (evidence + verification trust layer) → §17.4
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -650,12 +651,42 @@ built and executed.
 | Brand-new project reported `ON_TRACK` | Discouraging and wrong; caused by reading a creation timestamp as activity |
 | CSRF blocked anonymous login | A user who had not called `/api/auth/session` could not log in at all |
 
-### 17.4 Not yet built
+### 17.4 Phase 4 - Delivered
 
-Phases 4–14. The **schema** for evidence, verification, AI twin, potential assessments, mentorship, opportunities, support, notifications, messaging, documents, admin and ops exists and is migrated — but the **services, routes and UI do not**. Nothing is stubbed or faked; those routes are absent.
+| Item | Verified result |
+| --- | --- |
+| Trust ladder | Six ordered levels with `REJECTED` deliberately **outside** the ladder, so a rejection can never inflate a level |
+| Derivation | `deriveTrust()` = highest APPROVED, non-revoked, non-expired decision. Expired approvals lapse automatically; a newer rejection supersedes for display while the historical level is preserved |
+| Method ceiling | A stronger *method* may grant a weaker level, never the reverse. A mentor cannot manufacture organization-grade trust; admin review is capped at mentor grade |
+| Evidence | Polymorphic store with **explicit ownership resolution per subject type** - the database cannot enforce it, so the code does |
+| Submission queue | Separate `verification_submissions` table with assignee, workflow state and decision trail; the ledger remains the source of truth |
+| Decisions | Reviewer cannot decide their own claim; a second decision is a conflict; an approval requires a stated level and a rejection forbids one |
+| Revocation | Approvals and evidence are revocable; the derived level falls back automatically because it is computed rather than incremented |
+| Cached statuses | Claim `verification_status` columns are recomputed by `refreshClaimTrust()` - the only writer - so they cannot be edited into a lie |
+| Endpoints | 4 live routes (evidence, submissions, submission, revoke) plus `GET|POST /api/projects/:id/evidence` |
+| Tests | **216 passing** (+46 this phase: 22 ladder unit, 24 verification integration) |
 
-### 17.5 Next action — Phase 4
+**Bugs found by the tests during this phase and fixed:**
 
-Evidence store and verification trust layer: `evidence` creation with subject validation,
-`verification_records` as an append-only ledger, trust-ladder derivation
-(`highest APPROVED, non-revoked record`), submissions, admin decisions, and revocation.
+| Bug | Impact |
+| --- | --- |
+| Non-admin reviewers (mentors) could not read submissions at all | The mentor-verification model was unusable - the queue was effectively admin-only |
+| A decision with no attached artefact violated the evidence FK | An organization confirming employment without an upload could not record a decision |
+| A rejected claim displayed as `UNVERIFIED` | Hid a decision that had actually been made |
+| `db:verify` rejected the new `verification_submissions` table | The verifier flagged an unregistered table - the control working as designed |
+
+A schema change accompanied the fix: `verification_records` now carries `subject_type` + `subject_id`
+and a **nullable** `evidence_id`. This is a better model - a ledger entry survives deletion of the
+artefact it referenced, and the ledger can be queried by claim without a join.
+
+### 17.5 Not yet built
+
+Phases 5-14. The **schema** for AI twin, potential assessments, mentorship, opportunities, support,
+notifications, messaging, documents, admin and ops exists and is migrated - but the **services,
+routes and UI do not**. Nothing is stubbed or faked; those routes are absent.
+
+### 17.6 Next action - Phase 5
+
+AI Twin and the AI layer: the `AIProvider` abstraction, the deterministic `heuristic` provider, the
+prompt registry with versions, the twin context builder, and the grounding check that strips
+unresolved evidence references and rejects ungrounded claims.

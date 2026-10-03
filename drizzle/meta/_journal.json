@@ -15,6 +15,20 @@
       "when": 1790962455822,
       "tag": "0001_peaceful_grandmaster",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1791039516156,
+      "tag": "0002_foamy_mentallo",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1791041818594,
+      "tag": "0003_flaky_odin",
+      "breakpoints": true
     }
   ]
 }

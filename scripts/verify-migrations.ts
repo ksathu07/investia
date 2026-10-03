@@ -42,6 +42,7 @@ const EXPECTED_TABLES = [
   'project_tags',
   'evidence',
   'verification_records',
+  'verification_submissions',
   'reports',
   'moderation_actions',
   'ai_twins',

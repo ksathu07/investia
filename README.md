@@ -28,7 +28,7 @@ repository — nothing is claimed that is not built and tested.
 | 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 216 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 223 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -57,7 +57,12 @@ Four properties hold across all of it:
 4. **Trust is derived, never assigned.** A claim's verification level is the highest APPROVED,
    non-revoked, non-expired decision on an append-only ledger. Nobody - including an admin and
    including the claimant - can set it directly, and revoking an approval lowers it automatically.
-5. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
+5. **A claim's trust is not its evidence's trust.** Approving one document raises that document's
+   status only. Other artefacts on the same claim stay self-reported until somebody checks them,
+   because reporting "4 verified documents" when one was examined is the exact lie this product
+   exists not to tell. Equally, a reviewer may only attest with a method their role entitles
+   them to: a mentor cannot verify on an organization's behalf.
+6. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
    handler cannot opt out of.
 
 ---

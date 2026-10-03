@@ -657,14 +657,14 @@ built and executed.
 | --- | --- |
 | Trust ladder | Six ordered levels with `REJECTED` deliberately **outside** the ladder, so a rejection can never inflate a level |
 | Derivation | `deriveTrust()` = highest APPROVED, non-revoked, non-expired decision. Expired approvals lapse automatically; a newer rejection supersedes for display while the historical level is preserved |
-| Method ceiling | A stronger *method* may grant a weaker level, never the reverse. A mentor cannot manufacture organization-grade trust; admin review is capped at mentor grade |
-| Evidence | Polymorphic store with **explicit ownership resolution per subject type** - the database cannot enforce it, so the code does |
+| Method ceiling | Two independent checks. *Strength*: a stronger method may grant a weaker level, never the reverse. *Authority*: roles map to the methods they may attest with, so a mentor cannot speak for an organization |
+| Evidence | Polymorphic store with **explicit ownership resolution per subject type** - the database cannot enforce it, so the code does. Each row's status derives **only** from decisions that named that row |
 | Submission queue | Separate `verification_submissions` table with assignee, workflow state and decision trail; the ledger remains the source of truth |
-| Decisions | Reviewer cannot decide their own claim; a second decision is a conflict; an approval requires a stated level and a rejection forbids one |
+| Decisions | Reviewer cannot decide their own claim (**including an admin's own**); a second decision is a conflict; an approval requires a stated level and a rejection forbids one |
 | Revocation | Approvals and evidence are revocable; the derived level falls back automatically because it is computed rather than incremented |
 | Cached statuses | Claim `verification_status` columns are recomputed by `refreshClaimTrust()` - the only writer - so they cannot be edited into a lie |
 | Endpoints | 4 live routes (evidence, submissions, submission, revoke) plus `GET|POST /api/projects/:id/evidence` |
-| Tests | **216 passing** (+46 this phase: 22 ladder unit, 24 verification integration) |
+| Tests | **223 passing** (+53 this phase: 22 ladder unit, 31 verification integration) |
 
 **Bugs found by the tests during this phase and fixed:**
 
@@ -674,6 +674,24 @@ built and executed.
 | A decision with no attached artefact violated the evidence FK | An organization confirming employment without an upload could not record a decision |
 | A rejected claim displayed as `UNVERIFIED` | Hid a decision that had actually been made |
 | `db:verify` rejected the new `verification_submissions` table | The verifier flagged an unregistered table - the control working as designed |
+
+**Bugs found by review after the first green run.** These passed every test that existed at the
+time; the tests were asserting the implementation rather than the invariant, which is the more
+dangerous failure. Each is now covered by a test that fails against the old code:
+
+| Bug | Why it mattered |
+| --- | --- |
+| **Evidence rows were bulk-promoted.** `refreshClaimTrust` copied the claim's level onto every evidence row it owned | Approving one certificate silently marked three unrelated self-posted links as verified, and `verifiedEvidenceCount` reported them as checked. This is manufactured evidence - the failure the whole system exists to prevent |
+| **`verifiedEvidenceCount` read that stale column** rather than deriving per row | The public trust view over-reported how much had actually been examined |
+| **A mentor could mint organization-grade trust.** `checkMethodGrants` asked "is this method strong enough?" but never "is this person entitled to use it?" | Any mentor could file `method: ORGANIZATION` and produce `ORGANIZATION_VERIFIED`. Fixed with a role→method table plus `checkMethodAuthority` |
+| **`NEEDS_INFO` was recorded as `REJECTED`** | Asking a claimant for a clearer document told them their claim was **denied**, and persisted that lie in the append-only ledger where it cannot be edited |
+| **`NEEDS_INFO` set `decided_at = NULL`**, violating the `decided_at is not null` constraint | A latent runtime failure on the least-common path - exactly the kind that only shows up in production |
+| **An admin could review their own claim** (`!reviewer.isAdmin && ...`) | The one case where nothing technical prevents circular trust, so the explicit check matters most there |
+
+The two structural lessons, recorded because they will recur: a *cache* that is written from a
+derived value must be written **per entity**, never broadcast to siblings; and a *permission* has
+two halves - what the action can do, and who may perform it - and validating only one leaves the
+system open.
 
 A schema change accompanied the fix: `verification_records` now carries `subject_type` + `subject_id`
 and a **nullable** `evidence_id`. This is a better model - a ledger entry survives deletion of the

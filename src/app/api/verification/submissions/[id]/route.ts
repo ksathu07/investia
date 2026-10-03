@@ -34,6 +34,10 @@ const actorOf = (auth: AuthContext): VerificationActor => ({
   userId: auth.userId,
   isAdmin: isSuperuser(auth),
   canReview: hasCapability(auth, 'verification:review'),
+  // Carried so the service can check that the reviewer is entitled to attest with
+  // the method they chose — holding `verification:review` does not make a mentor an
+  // organization.
+  roles: auth.roles,
 });
 
 const getRoute = defineRoute(

@@ -1,4 +1,5 @@
 import type { verificationDecisionEnum, verificationStatusEnum, verificationMethodEnum } from '../../db/schema/enums';
+import type { RoleCode } from '../../auth/capabilities';
 
 /**
  * The trust ladder.
@@ -172,7 +173,32 @@ export function deriveTrust(entries: readonly LedgerEntry[], now = new Date()): 
 }
 
 /* -------------------------------------------------------------------------- */
-/* Method → level                                                             */
+/* Evidence-level derivation                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The trust carried by a single piece of evidence.
+ *
+ * This exists because a claim's level and an evidence row's level are **not** the
+ * same quantity. A claim may be mentor-verified because of one checked document
+ * while it also carries three unchecked self-reported links. Copying the claim's
+ * level onto every one of those rows would manufacture evidence that was never
+ * examined — the exact failure mode this system exists to avoid. So each evidence
+ * row derives only from the decisions that referenced *that row*.
+ *
+ * Evidence that has never been checked is `SELF_REPORTED`, not `UNVERIFIED`: the
+ * person did provide something, and the ladder should say so honestly.
+ */
+export function deriveEvidenceTrust(
+  entries: readonly LedgerEntry[],
+  now = new Date(),
+): TrustStatus {
+  const level = deriveTrust(entries, now).level;
+  return level === 'UNVERIFIED' ? 'SELF_REPORTED' : level;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Method -> level                                                             */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -192,6 +218,72 @@ type VerificationMethodKey =
   | 'ASSESSMENT'
   | 'ADMIN_REVIEW'
   | 'SELF_DECLARATION';
+
+/**
+ * Which methods a role is entitled to *use*, independent of what level they grant.
+ *
+ * `checkMethodGrants` alone is not enough. It asks "is this method strong enough to
+ * establish that level?", but not "is this person entitled to speak for that
+ * institution?". Without this table a mentor — who holds `verification:review` —
+ * could attest with method `ORGANIZATION` and mint organization-grade trust, which
+ * is precisely the failure the ladder exists to prevent.
+ *
+ * Note the asymmetry with the ladder: `SELF_DECLARATION` is granted to nobody here.
+ * A claimant already has their own word; letting a *reviewer* file a
+ * self-declaration would turn "verified by nobody" into a ledger entry.
+ */
+const METHODS_FOR_ROLE: Record<RoleCode, readonly VerificationMethodKey[]> = {
+  TALENT: [],
+  INVESTOR: [],
+  // A mentor has firsthand standing over their own field, and can check documents
+  // and public sources on anyone's claim.
+  MENTOR: ['DOCUMENT', 'EXTERNAL_SOURCE', 'MENTOR', 'ASSESSMENT'],
+  // An organization speaks for employment and enrollment — but only within its own
+  // scope, which the route enforces separately via `verification:review:own-org`.
+  ORGANIZATION: ['DOCUMENT', 'EXTERNAL_SOURCE', 'ORGANIZATION'],
+  ADMIN: ['DOCUMENT', 'EXTERNAL_SOURCE', 'MENTOR', 'ORGANIZATION', 'ASSESSMENT', 'ADMIN_REVIEW'],
+};
+
+const NO_METHODS: readonly VerificationMethodKey[] = [];
+
+/** Every method a general (non-role-specific) reviewer may use. */
+export const GENERAL_REVIEWER_METHODS: readonly VerificationMethodKey[] = [
+  'DOCUMENT',
+  'EXTERNAL_SOURCE',
+  'MENTOR',
+  'ASSESSMENT',
+];
+
+/**
+ * Methods the given roles may attest with.
+ *
+ * Roles are unioned: a user who is both a mentor and an organization member may use
+ * either institution's method, because the second role genuinely grants that standing.
+ */
+export function methodsForRoles(roles: readonly RoleCode[]): readonly VerificationMethodKey[] {
+  if (roles.length === 0) return NO_METHODS;
+  const set = new Set<VerificationMethodKey>();
+  for (const role of roles) for (const method of METHODS_FOR_ROLE[role]) set.add(method);
+  return [...set];
+}
+
+/**
+ * Check that an actor may attest with `method` at all.
+ *
+ * Separate from `checkMethodGrants` on purpose: that answers "how strong is this
+ * method", this answers "does this person get to use it".
+ */
+export function checkMethodAuthority(
+  method: VerificationMethodKey,
+  allowed: readonly string[],
+): MethodCheck {
+  if (allowed.includes(method)) return { allowed: true, level: null };
+  return {
+    allowed: false,
+    level: null,
+    reason: `Your role cannot attest with ${method.toLowerCase().replace(/_/g, ' ')}.`,
+  };
+}
 
 const LEVEL_FOR_METHOD: Record<VerificationMethodKey, TrustLevel | null> = {
   DOCUMENT: 'DOCUMENT_VERIFIED',

@@ -5,7 +5,7 @@ import type { Db } from '@/server/db/client';
 import { education, experiences } from '@/server/db/schema/profile-content';
 import { projectMembers, projects } from '@/server/db/schema/projects';
 import { userSkills } from '@/server/db/schema/skills';
-import { evidence } from '@/server/db/schema/trust';
+import { evidence, verificationSubmissions } from '@/server/db/schema/trust';
 import { users } from '@/server/db/schema/identity';
 import { AppError } from '@/server/lib/errors';
 import { register } from '@/server/modules/auth/service';
@@ -81,8 +81,29 @@ async function createSkillClaim(userId: string, slug = 'python') {
 
 const self = (userId: string) => ({ userId, isAdmin: false });
 const admin = (userId: string) => ({ userId, isAdmin: true });
+/** An admin reviewing: may use any method, but still cannot review themselves. */
+const adminReviewerActor = (userId: string) => ({
+  userId,
+  isAdmin: true,
+  canReview: true,
+  roles: ['ADMIN'] as const,
+});
 /** A reviewer holds verification:review without being an administrator. */
 const reviewerActor = (userId: string) => ({ userId, isAdmin: false, canReview: true });
+/** A mentor reviewing: can attest with MENTOR, never with ORGANIZATION. */
+const mentorActor = (userId: string) => ({
+  userId,
+  isAdmin: false,
+  canReview: true,
+  roles: ['MENTOR'] as const,
+});
+/** An organization member reviewing: may attest for an organization. */
+const organizationActor = (userId: string) => ({
+  userId,
+  isAdmin: false,
+  canReview: true,
+  roles: ['ORGANIZATION'] as const,
+});
 
 describe('subject resolution', () => {
   it('resolves the owner of each supported claim type', async () => {
@@ -261,7 +282,7 @@ describe('verification workflow', () => {
 
     expect(submission.status).toBe('PENDING');
 
-    await decideVerification(db, reviewerActor(reviewer.userId), submission.id, {
+    await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
       decision: 'APPROVED',
       method: 'DOCUMENT',
       resultingStatus: 'DOCUMENT_VERIFIED',
@@ -324,7 +345,7 @@ describe('verification workflow', () => {
     );
 
     await expect(
-      decideVerification(db, reviewerActor(reviewer.userId), submission.id, {
+      decideVerification(db, mentorActor(reviewer.userId), submission.id, {
         decision: 'APPROVED',
         method: 'MENTOR',
         resultingStatus: 'MENTOR_VERIFIED',
@@ -343,7 +364,7 @@ describe('verification workflow', () => {
       submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
     );
 
-    await decideVerification(db, reviewerActor(reviewer.userId), submission.id, {
+    await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
       decision: 'REJECTED',
       method: 'DOCUMENT',
       notes: 'Uploaded file could not be matched to the issuing body',
@@ -355,6 +376,233 @@ describe('verification workflow', () => {
 
     const [skillRow] = await db.select().from(userSkills).where(eq(userSkills.id, claim.id));
     expect(skillRow?.verificationStatus).toBe('REJECTED');
+  });
+
+  it('refuses to let a mentor attest with the organization method', async () => {
+    const owner = await createUser();
+    const mentor = await createReviewer('MENTOR');
+
+    const claim = await createSkillClaim(owner.userId);
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+
+    // checkMethodGrants alone would allow this: ORGANIZATION can grant
+    // ORGANIZATION_VERIFIED. The missing question was whether a *mentor* gets to
+    // speak for an organization, which is the whole point of the trust ladder.
+    await expect(
+      decideVerification(db, mentorActor(mentor.userId), submission.id, {
+        decision: 'APPROVED',
+        method: 'ORGANIZATION',
+        resultingStatus: 'ORGANIZATION_VERIFIED',
+      }),
+    ).rejects.toThrow(/cannot attest with organization/i);
+
+    expect((await getClaimTrust(db, 'USER_SKILL', claim.id)).status).not.toBe(
+      'ORGANIZATION_VERIFIED',
+    );
+  });
+
+  it('lets an organization attest with the organization method', async () => {
+    const owner = await createUser();
+    const orgReviewer = await createReviewer('ORGANIZATION');
+
+    const claim = await createSkillClaim(owner.userId);
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+
+    await decideVerification(db, organizationActor(orgReviewer.userId), submission.id, {
+      decision: 'APPROVED',
+      method: 'ORGANIZATION',
+      resultingStatus: 'ORGANIZATION_VERIFIED',
+    });
+
+    expect((await getClaimTrust(db, 'USER_SKILL', claim.id)).status).toBe(
+      'ORGANIZATION_VERIFIED',
+    );
+  });
+
+  it('never lets an admin review their own claim', async () => {
+    // An administrator reviewing themselves is precisely the case where nothing
+    // technical prevents it, which is why the check must not be gated on role.
+    const adminUser = await createUser();
+    await grantRole(db, adminUser.userId, 'ADMIN');
+
+    const claim = await createSkillClaim(adminUser.userId);
+    const submission = await submitVerification(
+      db,
+      adminUser.userId,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+
+    await expect(
+      decideVerification(db, adminReviewerActor(adminUser.userId), submission.id, {
+        decision: 'APPROVED',
+        method: 'ADMIN_REVIEW',
+        resultingStatus: 'MENTOR_VERIFIED',
+      }),
+    ).rejects.toThrow(/cannot review your own/i);
+  });
+
+  it('treats NEEDS_INFO as a workflow state, not a rejection', async () => {
+    const owner = await createUser();
+    const reviewer = await createReviewer('MENTOR');
+    const claim = await createSkillClaim(owner.userId);
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+
+    await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
+      decision: 'NEEDS_INFO',
+      method: 'DOCUMENT',
+      notes: 'Please upload the certificate itself',
+    });
+
+    // A request for more information is not a refusal. Reporting it as REJECTED
+    // would tell the claimant their claim was denied when a document was merely
+    // missing, and would persist that lie in the ledger.
+    const trust = await getClaimTrust(db, 'USER_SKILL', claim.id);
+    expect(trust.status).not.toBe('REJECTED');
+    expect(trust.status).toBe('UNVERIFIED');
+
+    const [row] = await db
+      .select()
+      .from(verificationSubmissions)
+      .where(eq(verificationSubmissions.id, submission.id));
+    expect(row?.status).toBe('NEEDS_INFO');
+    expect(row?.decidedAt).not.toBeNull();
+  });
+
+  it('does not mark unexamined evidence as verified when the ledger is refreshed', async () => {
+    // Guards the specific regression: refreshing a claim used to copy the claim's
+    // level onto every evidence row it owned, including rows no reviewer had seen.
+    const owner = await createUser();
+    const reviewer = await createReviewer('MENTOR');
+    const claim = await createSkillClaim(owner.userId);
+
+    const checked = await createEvidence(db, self(owner.userId), {
+      subjectType: 'USER_SKILL',
+      subjectId: claim.id,
+      sourceType: 'DOCUMENT',
+      title: 'Certificate',
+    });
+    await createEvidence(db, self(owner.userId), {
+      subjectType: 'USER_SKILL',
+      subjectId: claim.id,
+      sourceType: 'USER_INPUT',
+      title: 'Unrelated self-posted link',
+    });
+
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({
+        subjectType: 'USER_SKILL',
+        subjectId: claim.id,
+        evidenceId: checked.id,
+      }),
+    );
+    await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
+      decision: 'APPROVED',
+      method: 'MENTOR',
+      resultingStatus: 'MENTOR_VERIFIED',
+    });
+
+    await refreshClaimTrust(db, 'USER_SKILL', claim.id);
+
+    const rows = await db.select().from(evidence).where(eq(evidence.subjectId, claim.id));
+    const untouched = rows.find((r) => r.title === 'Unrelated self-posted link');
+    expect(untouched?.verificationStatus).toBe('SELF_REPORTED');
+  });
+
+  it('never promotes evidence nobody examined when one document is approved', async () => {
+    const owner = await createUser();
+    const reviewer = await createReviewer('MENTOR');
+    const claim = await createSkillClaim(owner.userId);
+
+    // Three artefacts the claimant attached. A reviewer will check exactly one.
+    const checked = await createEvidence(db, self(owner.userId), {
+      subjectType: 'USER_SKILL',
+      subjectId: claim.id,
+      sourceType: 'DOCUMENT',
+      title: 'Certificate',
+    });
+    for (const title of ['Self-posted project', 'Screenshot', 'Blog link']) {
+      await createEvidence(db, self(owner.userId), {
+        subjectType: 'USER_SKILL',
+        subjectId: claim.id,
+        sourceType: 'USER_INPUT',
+        title,
+      });
+    }
+
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({
+        subjectType: 'USER_SKILL',
+        subjectId: claim.id,
+        evidenceId: checked.id,
+      }),
+    );
+    await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
+      decision: 'APPROVED',
+      method: 'MENTOR',
+      resultingStatus: 'MENTOR_VERIFIED',
+    });
+
+    // The claim is mentor-verified, but only the artefact that was examined says so.
+    // Marking all four would claim three documents were reviewed when they were not.
+    const rows = await db.select().from(evidence).where(eq(evidence.subjectId, claim.id));
+    expect(rows.filter((r) => r.verificationStatus === 'MENTOR_VERIFIED')).toHaveLength(1);
+
+    const trust = await getClaimTrust(db, 'USER_SKILL', claim.id);
+    expect(trust.level).toBe('MENTOR_VERIFIED');
+    expect(trust.evidenceCount).toBe(4);
+    expect(trust.verifiedEvidenceCount).toBe(1);
+  });
+
+  it('drops the evidence level back when the approval behind it is revoked', async () => {
+    const owner = await createUser();
+    const reviewer = await createReviewer('MENTOR');
+    const adminUser = await createUser();
+    await grantRole(db, adminUser.userId, 'ADMIN');
+
+    const claim = await createSkillClaim(owner.userId);
+    const artefact = await createEvidence(db, self(owner.userId), {
+      subjectType: 'USER_SKILL',
+      subjectId: claim.id,
+      sourceType: 'DOCUMENT',
+      title: 'Certificate',
+    });
+
+    const submission = await submitVerification(
+      db,
+      owner.userId,
+      submitVerificationSchema.parse({
+        subjectType: 'USER_SKILL',
+        subjectId: claim.id,
+        evidenceId: artefact.id,
+      }),
+    );
+    const approved = await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
+      decision: 'APPROVED',
+      method: 'MENTOR',
+      resultingStatus: 'MENTOR_VERIFIED',
+    });
+
+    await revokeVerificationRecord(db, admin(adminUser.userId), approved.id, 'Forged document');
+
+    const [row] = await db.select().from(evidence).where(eq(evidence.id, artefact.id));
+    expect(row?.verificationStatus).toBe('SELF_REPORTED');
+    expect((await getClaimTrust(db, 'USER_SKILL', claim.id)).verifiedEvidenceCount).toBe(0);
   });
 
   it('refuses a second decision on the same submission', async () => {
@@ -444,7 +692,7 @@ describe('revocation', () => {
       owner.userId,
       submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
     );
-    const approved = await decideVerification(db, reviewerActor(reviewer.userId), submission.id, {
+    const approved = await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
       decision: 'APPROVED',
       method: 'MENTOR',
       resultingStatus: 'MENTOR_VERIFIED',
@@ -478,7 +726,7 @@ describe('revocation', () => {
       owner.userId,
       submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
     );
-    const approved = await decideVerification(db, reviewerActor(reviewer.userId), submission.id, {
+    const approved = await decideVerification(db, mentorActor(reviewer.userId), submission.id, {
       decision: 'APPROVED',
       method: 'MENTOR',
       resultingStatus: 'MENTOR_VERIFIED',

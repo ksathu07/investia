@@ -23,13 +23,19 @@ import { offsetOf } from '../../lib/pagination';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
 import { recomputeUserSkillEvidence } from '../skills/service';
 import {
+  checkMethodAuthority,
   checkMethodGrants,
+  deriveEvidenceTrust,
   deriveTrust,
   isThirdPartyVerified,
+  methodsForRoles,
+  GENERAL_REVIEWER_METHODS,
   type LedgerEntry,
   type TrustStatus,
+  type VerificationMethod,
 } from './status';
 import type { VerificationStatus } from './status';
+import type { RoleCode } from '../../auth/capabilities';
 import type {
   ClaimTrustView,
   CreateEvidenceInput,
@@ -314,6 +320,8 @@ export async function revokeEvidence(
     metadata: { evidenceId, reason },
   });
 
+  // Revoked evidence drops out of every derived count, and the claim's level must
+  // not keep resting on a decision whose artefact no longer exists.
   await refreshClaimTrust(db, row.subjectType, row.subjectId);
 }
 
@@ -435,14 +443,49 @@ export async function listSubmissions(
  * administrators. Collapsing the two would make the review queue admin-only, which
  * would defeat the mentor-verification model entirely.
  */
+/**
+ * Who is acting.
+ *
+ * `canReview` is separate from `isAdmin` on purpose: most reviewers in this system
+ * are ordinary mentors or organization members with `verification:review`, not
+ * administrators. Collapsing the two would make the review queue admin-only, which
+ * would defeat the mentor-verification model entirely.
+ *
+ * `roles` is separate again: holding the review capability says you may review,
+ * and your roles say what you are entitled to *attest as*.
+ */
 export interface VerificationActor {
   userId: string;
   isAdmin: boolean;
   canReview?: boolean;
+  /**
+   * The actor's roles.
+   *
+   * Present so a decision can check that the reviewer is entitled to speak for the
+   * institution they are attesting with. Omitting it is treated as "an ordinary
+   * reviewer" (see `allowedReviewMethods`), which is the safe default: a caller that
+   * does not declare roles can still mentor-review and document-review, but can
+   * never organization- or admin-review.
+   */
+  roles?: readonly RoleCode[];
 }
 
 export function canReviewClaims(actor: VerificationActor): boolean {
   return actor.isAdmin || actor.canReview === true;
+}
+
+/**
+ * Which verification methods this actor may attest with.
+ *
+ * Declared roles are authoritative when present. When they are not — an internal
+ * caller or a test that only knows the actor can review — the actor is treated as a
+ * general reviewer. That default is deliberately narrow: it cannot grant
+ * organization or admin standing, so forgetting to pass roles fails closed.
+ */
+export function allowedReviewMethods(actor: VerificationActor): readonly VerificationMethod[] {
+  if (actor.isAdmin) return methodsForRoles(['ADMIN']);
+  if (actor.roles && actor.roles.length > 0) return methodsForRoles(actor.roles);
+  return GENERAL_REVIEWER_METHODS;
 }
 
 export async function getSubmission(db: Db, actor: VerificationActor, submissionId: string) {
@@ -495,11 +538,22 @@ export async function decideVerification(
     throw AppError.conflict(`This request has already been ${submission.status.toLowerCase()}`);
   }
 
-  // A reviewer cannot decide their own claim: the trust layer would be circular.
-  if (!reviewer.isAdmin && submission.userId === reviewer.userId) {
+  // A reviewer cannot decide their own claim, admin or not: the trust layer would be
+  // circular. An administrator reviewing their own claim is exactly the case where
+  // the absence of a technical obstacle makes the check most necessary.
+  if (submission.userId === reviewer.userId) {
     throw AppError.forbidden('You cannot review your own verification request');
   }
 
+  // Two independent questions: may this person use this method at all, and may this
+  // method grant this level? Both must pass. Checking only the second lets a mentor
+  // mint organization-grade trust by simply naming the organization method.
+  const authority = checkMethodAuthority(input.method, allowedReviewMethods(reviewer));
+  if (!authority.allowed) {
+    throw AppError.forbidden(authority.reason ?? 'Your role cannot use that verification method');
+  }
+
+  let resultingStatus: TrustStatus;
   if (input.decision === 'APPROVED') {
     const check = checkMethodGrants(input.method, input.resultingStatus as TrustStatus);
     if (!check.allowed) {
@@ -507,11 +561,19 @@ export async function decideVerification(
       // reviewer believing their decision carried more weight than it does.
       throw AppError.unprocessable(check.reason ?? 'This method cannot grant that trust level');
     }
+    resultingStatus = input.resultingStatus as TrustStatus;
+  } else if (input.decision === 'REJECTED') {
+    resultingStatus = 'REJECTED';
+  } else {
+    // `NEEDS_INFO` is a workflow outcome, not a verdict. It must not be recorded as a
+    // rejection: a reviewer asking for a clearer document is not refusing the claim,
+    // and writing REJECTED here would make `deriveTrust` report the claim as rejected.
+    // The current level is recorded instead, so the ledger entry reads "unchanged".
+    const current = await getClaimTrust(db, submission.subjectType, submission.subjectId);
+    resultingStatus = current.level as TrustStatus;
   }
 
   const now = new Date();
-  const resultingStatus: TrustStatus =
-    input.decision === 'APPROVED' ? (input.resultingStatus as TrustStatus) : 'REJECTED';
 
   const decisioned = await db.transaction(async (tx: Tx) => {
     const [record] = await tx
@@ -547,8 +609,11 @@ export async function decideVerification(
               ? 'APPROVED'
               : 'REJECTED',
         reviewNote: input.notes ?? null,
-        decidedAt: input.decision === 'NEEDS_INFO' ? null : now,
-        decidedBy: input.decision === 'NEEDS_INFO' ? null : reviewer.userId,
+        // NEEDS_INFO is a decided state, not a pending one, so the constraint
+        // `decided_at is not null` applies to it exactly as it does to APPROVED and
+        // REJECTED. The claimant can act on it immediately.
+        decidedAt: now,
+        decidedBy: reviewer.userId,
         assignedTo: reviewer.userId,
         updatedAt: new Date(),
       })
@@ -572,6 +637,12 @@ export async function decideVerification(
     },
   });
 
+  // Only the evidence that was actually examined may change status. Refreshing the
+  // whole claim here would promote every unrelated self-reported link on the claim.
+  if (submission.evidenceId) {
+    await refreshEvidenceTrust(db, submission.evidenceId);
+  }
+
   // The claim's cached status is recomputed from the ledger, never assigned.
   await refreshClaimTrust(db, submission.subjectType, submission.subjectId);
 
@@ -579,11 +650,42 @@ export async function decideVerification(
 }
 
 /**
- * All-zero UUID used as the evidence anchor for a decision with no attached
- * evidence. It is deliberately not a real row: the ledger entry is about the claim,
- * and pretending otherwise would fabricate an artefact.
+ * Recompute one evidence row's status from the decisions that referenced it.
+ *
+ * Called per evidence row rather than per claim, because a claim's level and an
+ * evidence row's level are different quantities. Promoting every evidence row on a
+ * claim to the claim's level would fabricate verification for artefacts nobody
+ * looked at — including rows the claimant attached after the review.
  */
+export async function refreshEvidenceTrust(db: Db, evidenceId: string): Promise<TrustStatus> {
+  const rows = await db
+    .select({
+      decision: verificationRecords.decision,
+      resultingStatus: verificationRecords.resultingStatus,
+      revokedAt: verificationRecords.revokedAt,
+      expiresAt: verificationRecords.expiresAt,
+      decidedAt: verificationRecords.decidedAt,
+    })
+    .from(verificationRecords)
+    .where(eq(verificationRecords.evidenceId, evidenceId));
 
+  const status = deriveEvidenceTrust(
+    rows.map((row): LedgerEntry => ({
+      decision: row.decision,
+      resultingStatus: row.resultingStatus,
+      revokedAt: row.revokedAt,
+      expiresAt: row.expiresAt,
+      decidedAt: row.decidedAt,
+    })),
+  );
+
+  await db
+    .update(evidence)
+    .set({ verificationStatus: status, updatedAt: new Date() })
+    .where(eq(evidence.id, evidenceId));
+
+  return status;
+}
 
 /**
  * Revoke an approval.
@@ -630,6 +732,12 @@ export async function revokeVerificationRecord(
     metadata: { recordId },
   });
 
+  // The revoked decision must also stop counting toward the evidence row it backed,
+  // or the artefact would keep displaying a trust level nobody stands behind.
+  if (record.evidenceId) {
+    await refreshEvidenceTrust(db, record.evidenceId);
+  }
+
   await refreshClaimTrust(db, record.subjectType, record.subjectId);
 }
 
@@ -644,6 +752,14 @@ async function ownerOfClaim(db: Db, subjectType: SubjectType, subjectId: string)
 /* Trust derivation                                                            */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * A claim's trust, derived from the ledger.
+ *
+ * The claim's own level and its evidence rows' levels are computed separately on
+ * purpose: the claim level is the strongest active approval of the claim, while each
+ * evidence row reflects only the decisions that referenced that row. Collapsing the
+ * two would report "3 verified documents" when one was actually checked.
+ */
 export async function getClaimTrust(
   db: Db,
   subjectType: SubjectType,
@@ -653,6 +769,7 @@ export async function getClaimTrust(
     db
       .select({
         id: verificationRecords.id,
+        evidenceId: verificationRecords.evidenceId,
         decision: verificationRecords.decision,
         resultingStatus: verificationRecords.resultingStatus,
         method: verificationRecords.method,
@@ -672,6 +789,7 @@ export async function getClaimTrust(
       .orderBy(desc(verificationRecords.decidedAt)),
     db
       .select({
+        id: evidence.id,
         verificationStatus: evidence.verificationStatus,
         revokedAt: evidence.revokedAt,
       })
@@ -684,6 +802,27 @@ export async function getClaimTrust(
         ),
       ),
   ]);
+
+  // Each evidence row derives from only the decisions that named it.
+  const recordsByEvidence = new Map<string, LedgerEntry[]>();
+  for (const row of recordRows) {
+    if (!row.evidenceId) continue;
+    const list = recordsByEvidence.get(row.evidenceId) ?? [];
+    list.push({
+      decision: row.decision,
+      resultingStatus: row.resultingStatus,
+      revokedAt: row.revokedAt,
+      expiresAt: row.expiresAt,
+      decidedAt: row.decidedAt,
+    });
+    recordsByEvidence.set(row.evidenceId, list);
+  }
+
+  // Empty history yields SELF_REPORTED, which is also the stored default, so a row
+  // nobody has examined is never mistaken for verified.
+  const evidenceStatusById = new Map<string, TrustStatus>(
+    evidenceRows.map((row) => [row.id, deriveEvidenceTrust(recordsByEvidence.get(row.id) ?? [])]),
+  );
 
   const ledger: LedgerEntry[] = recordRows.map((row) => ({
     decision: row.decision,
@@ -705,7 +844,7 @@ export async function getClaimTrust(
     lastRejectedAt: derived.lastRejectedAt?.toISOString() ?? null,
     evidenceCount: evidenceRows.length,
     verifiedEvidenceCount: evidenceRows.filter((row) =>
-      isThirdPartyVerified(row.verificationStatus),
+      isThirdPartyVerified(evidenceStatusById.get(row.id) ?? 'UNVERIFIED'),
     ).length,
     records: recordRows.map((row) => ({
       id: row.id,
@@ -777,21 +916,11 @@ export async function refreshClaimTrust(
       break;
   }
 
-  // Evidence rows reflect the derived status of the evidence they carry, which is
-  // the strongest active approval touching that evidence row.
-  const strongest = trust.level;
-  if (trust.level !== 'UNVERIFIED') {
-    await db
-      .update(evidence)
-      .set({ verificationStatus: strongest as VerificationStatus, updatedAt: new Date() })
-      .where(
-        and(
-          eq(evidence.subjectType, subjectType),
-          eq(evidence.subjectId, subjectId),
-          isNull(evidence.revokedAt),
-        ),
-      );
-  }
+  // Evidence rows are deliberately NOT touched here. A claim's level and an evidence
+  // row's level are different quantities, and pushing the claim's level onto every
+  // row would mark unchecked artefacts as verified. Each row is refreshed by
+  // `refreshEvidenceTrust` at the moment a decision that named it is written or
+  // revoked — the only moments at which its status can legitimately change.
 
   return trust.status as TrustStatus;
 }

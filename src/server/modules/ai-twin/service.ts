@@ -19,6 +19,7 @@ import {
   type TwinContext,
   type TwinContextInput,
 } from './context';
+import { twinResponseSchema, type TwinResponse } from './schemas';
 
 /**
  * Assembling the twin's input from the database.
@@ -483,6 +484,32 @@ export async function listTwinVersions(db: Db, userId: string): Promise<AiTwinRo
     .from(aiTwins)
     .where(eq(aiTwins.userId, userId))
     .orderBy(desc(aiTwins.version));
+}
+
+/**
+ * Shape a twin for the wire.
+ *
+ * Parsed through `twinResponseSchema` rather than cast to it, so a change to
+ * `structuredState` that the API contract has not absorbed fails here instead of
+ * silently reaching a client as an unexpected shape.
+ */
+export function toTwinResponse(twin: AiTwinRow): TwinResponse {
+  return twinResponseSchema.parse({
+    id: twin.id,
+    version: twin.version,
+    contextHash: twin.contextHash,
+    headline: twin.headline,
+    summary: twin.summary,
+    evidenceCount: twin.evidenceCount,
+    verifiedEvidenceCount: twin.verifiedEvidenceCount,
+    dataCompleteness: twin.dataCompleteness,
+    confidence: twin.confidence,
+    provider: twin.provider,
+    model: twin.model,
+    degraded: twin.degraded,
+    generatedAt: twin.generatedAt.toISOString(),
+    structuredState: twin.structuredState,
+  });
 }
 
 /** Milestone totals per project, in one grouped query rather than N round-trips. */

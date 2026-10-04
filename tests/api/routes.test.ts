@@ -32,6 +32,9 @@ import { GET as publicProfileRoute } from '@/app/api/profiles/[handle]/route';
 import { GET as projectGetRoute, PATCH as projectPatchRoute } from '@/app/api/projects/[id]/route';
 import { GET as projectsListRoute, POST as projectsCreateRoute } from '@/app/api/projects/route';
 import { GET as skillsRoute } from '@/app/api/skills/route';
+import { GET as aiTwinRoute } from '@/app/api/ai-twin/route';
+import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/route';
+import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
 import {
   GET as projectEvidenceGetRoute,
   POST as projectEvidencePostRoute,
@@ -918,6 +921,171 @@ describe('verification: revocation through the real pipeline', () => {
         body: { reason: 'Does not exist' },
       }),
       params({ recordId: randomUUID() }),
+    );
+    expect(response.status).toBe(404);
+  });
+});
+
+describe('AI Twin API', () => {
+  // The twin describes the caller and nobody else. These tests exist to prove that at
+  // the HTTP layer: a service-level test cannot show that no route accepts an id.
+
+  it('returns 404 before a twin has been generated', async () => {
+    // An empty payload would be indistinguishable from a twin that found nothing to say.
+    const session = await signedIn();
+    const response = await aiTwinRoute(
+      buildRequest('GET', '/api/ai-twin', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('generates, reads, and reports whether it was a real rebuild', async () => {
+    const session = await signedIn();
+
+    const created = await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+    expect(created.status).toBe(201);
+    const createdBody = await created.json();
+    expect(createdBody.meta.created).toBe(true);
+
+    const read = await aiTwinRoute(buildRequest('GET', '/api/ai-twin', { session }), params({}));
+    expect(read.status).toBe(200);
+
+    const twin = (await read.json()).data;
+    expect(twin.version).toBe(1);
+    expect(twin.structuredState.counts).toBeDefined();
+    // The offline provider is not hidden from the client.
+    expect(twin.degraded).toBe(true);
+    expect(twin.provider).toBe('heuristic');
+    // No evidence means LOW confidence, and the payload says so rather than implying more.
+    expect(twin.confidence).toBe('LOW');
+  });
+
+  it('is a no-op on a second regenerate when nothing changed', async () => {
+    // A client retrying on a timeout must not fill the version history with duplicates.
+    const session = await signedIn();
+    await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+
+    const second = await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+    expect(second.status).toBe(200);
+    expect((await second.json()).meta.created).toBe(false);
+  });
+
+  it('writes a new version after the profile changes', async () => {
+    const session = await signedIn();
+    await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+
+    const project = await projectsCreateRoute(
+      buildRequest('POST', '/api/projects', {
+        session,
+        body: { title: `Twin Witness ${randomUUID().slice(0, 6)}` },
+      }),
+      params({}),
+    );
+    expect(project.status).toBe(201);
+    const { id: projectId } = (await project.json()).data as { id: string };
+
+    const evidence = await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Artefact', sourceType: 'PROJECT_ARTIFACT' },
+      }),
+      params({ id: projectId }),
+    );
+    expect(evidence.status).toBe(201);
+
+    const regenerated = await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+    expect(regenerated.status).toBe(201);
+    expect((await regenerated.json()).data.evidenceCount).toBe(1);
+  });
+
+  it('lists versions with exactly one marked current', async () => {
+    const session = await signedIn();
+    await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+    const project = await projectsCreateRoute(
+      buildRequest('POST', '/api/projects', {
+        session,
+        body: { title: `Versioned ${randomUUID().slice(0, 6)}` },
+      }),
+      params({}),
+    );
+    const { id: projectId } = (await project.json()).data as { id: string };
+    await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Second version witness' },
+      }),
+      params({ id: projectId }),
+    );
+    await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session }),
+      params({}),
+    );
+
+    const response = await aiTwinVersionsRoute(
+      buildRequest('GET', '/api/ai-twin/versions', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const rows = (await response.json()).data as { version: number; isCurrent: boolean }[];
+    expect(rows.map((row) => row.version)).toEqual([2, 1]);
+    expect(rows.filter((row) => row.isCurrent)).toHaveLength(1);
+  });
+
+  it('never exposes another user twin', async () => {
+    const [owner, stranger] = [await signedIn(), await signedIn()];
+    await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session: owner }),
+      params({}),
+    );
+
+    // There is no id parameter on these routes at all, so the only question is whether
+    // a session can reach a twin it did not generate. It cannot.
+    const response = await aiTwinRoute(
+      buildRequest('GET', '/api/ai-twin', { session: stranger }),
+      params({}),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('rejects an anonymous request', async () => {
+    const response = await aiTwinRoute(buildRequest('GET', '/api/ai-twin'), params({}));
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects regeneration without the CSRF header', async () => {
+    const session = await signedIn();
+    const response = await aiTwinRegenerateRoute(
+      buildRequest('POST', '/api/ai-twin/regenerate', { session, csrf: false }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('returns 404 for versions when nothing was ever generated', async () => {
+    const session = await signedIn();
+    const response = await aiTwinVersionsRoute(
+      buildRequest('GET', '/api/ai-twin/versions', { session }),
+      params({}),
     );
     expect(response.status).toBe(404);
   });

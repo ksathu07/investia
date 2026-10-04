@@ -23,13 +23,12 @@ repository — nothing is claimed that is not built and tested.
 | 2 | Authentication, sessions, RBAC | **Done** |
 | 3 | Profile, projects, skills, milestones | **Done** — 19 live endpoints |
 | 4 | Evidence + verification trust layer | **Done** - append-only ledger, revocation |
-| 5 | AI Twin + AI layer | **In progress** - provider contract, heuristic provider, prompts, grounding, twin context |
-| 5 | AI Twin | Not started (schema exists) |
+| 5 | AI Twin + AI layer | **Done** — deterministic offline provider, prompt registry, grounding, versioned twin |
 | 6 | Human Potential Engine | Not started (schema exists) |
 | 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 295 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 304 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -45,8 +44,11 @@ called done. **Currently: 295 tests passing, 0 lint errors, 0 type errors, build
 | Projects | `GET\|POST /api/projects`, `GET\|PATCH\|DELETE /api/projects/:id` |
 | Milestones | `GET\|POST …/milestones`, `PATCH\|DELETE …/milestones/:milestoneId`, `POST …/milestones/reorder` |
 | Members | `GET\|POST …/members` |
+| Evidence | `GET\|POST /api/verification/evidence`, `GET\|POST /api/projects/:id/evidence` |
+| Verification | `GET\|POST /api/verification/submissions`, `GET\|POST /api/verification/submissions/:id`, `POST /api/verification/records/:recordId/revoke` |
+| AI Twin | `GET /api/ai-twin`, `POST /api/ai-twin/regenerate`, `GET /api/ai-twin/versions` |
 
-Four properties hold across all of it:
+Six properties hold across all of it:
 
 1. **Derived values cannot be forged.** `profileCompletion`, `milestoneProgressPercent` and
    `healthScore` are computed from real rows by `computeProjectHealth` / `computeProfileCompletion`
@@ -63,7 +65,13 @@ Four properties hold across all of it:
    because reporting "4 verified documents" when one was examined is the exact lie this product
    exists not to tell. Equally, a reviewer may only attest with a method their role entitles
    them to: a mentor cannot verify on an organization's behalf.
-6. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
+6. **The AI layer degrades, it never fabricates.** There is a deterministic offline provider, so the
+   product works with no API key; when a model is unavailable its output is replaced by a computed
+   one and the result is flagged `degraded`. Every model claim is grounded: a citation that does not
+   resolve to real evidence is stripped, and a claim left with nothing is rejected rather than
+   published. The twin is a versioned snapshot keyed by a content hash, so regenerating an unchanged
+   profile writes nothing.
+7. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
    handler cannot opt out of.
 
 ---

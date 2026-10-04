@@ -1,12 +1,13 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–4 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–5 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
 > - Phase 2 (authentication + RBAC) → §4, §9, §17.2
 > - Phase 3 (profile, skills, projects, milestones) → §17.3
 > - Phase 4 (evidence + verification trust layer) → §17.4
+> - Phase 5 (AI Twin + AI layer) → §17.5
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -710,7 +711,7 @@ A schema change accompanied the fix: `verification_records` now carries `subject
 and a **nullable** `evidence_id`. This is a better model - a ledger entry survives deletion of the
 artefact it referenced, and the ledger can be queried by claim without a join.
 
-### 17.5 Phase 5 (in progress) - AI layer foundations
+### 17.5 Phase 5 - AI Twin and the AI layer
 
 | Item | State |
 | --- | --- |
@@ -722,9 +723,9 @@ artefact it referenced, and the ledger can be queried by claim without a join.
 | Hosted providers | **Not implemented.** `deepseek`/`nemotron`/`openai` throw a typed internal error. Registered, loudly absent |
 | Twin context builder | **Delivered.** Allow-listed, deterministically ordered, `contextHash`-stable; evidence is scoped by authorship **or** claim ownership |
 | Twin generation | **Delivered.** Immutable versioned snapshot; idempotent by `contextHash`; narrative grounded before persistence; every run on `ai_runs` |
-| HTTP surface | **Not implemented** — no `/api/ai-twin` route exists yet |
+| HTTP surface | **Delivered.** `GET /api/ai-twin`, `POST /api/ai-twin/regenerate`, `GET /api/ai-twin/versions` |
 | Human Potential Engine maths | **Not implemented** (Phase 6) |
-| Tests | **295 passing** (+52: 12 grounding, 14 provider/prompt, 16 twin context, 10 twin generation) |
+| Tests | **304 passing** (+61: 12 grounding, 14 provider/prompt, 16 twin context, 10 twin generation, 9 twin API) |
 
 Five decisions worth recording:
 
@@ -771,15 +772,27 @@ Generation adds three more enforced properties:
 
 Phases 6-14. The **schema** for potential assessments, mentorship, opportunities, support,
 notifications, messaging, documents, admin and ops exists and is migrated - but the **services, routes
-and UI do not**. Nothing is stubbed or faked; those routes are absent. The AI Twin has a service but
-no HTTP surface yet.
+and UI do not**. Nothing is stubbed or faked; those routes are absent.
 
-### 17.8 Next action - Phase 5 continued
+### 17.8 Phase 5 conclusion
 
-The HTTP surface for the twin: `GET /api/ai-twin` (current version, with rationale and counts),
-`POST /api/ai-twin/regenerate`, and the version list for diffing. Then Phase 6, the Human Potential
-Engine.
+Phase 5 is complete: provider contract, deterministic offline provider, degradation path, prompt
+registry with version pinning, grounding check, twin context builder, twin generation and the HTTP
+surface are all implemented and tested. Hosted providers remain deliberately unimplemented and throw
+a typed error rather than returning a fabricated result.
 
-Phase 5 is otherwise complete: provider contract, deterministic offline provider, degradation path,
-prompt registry with version pinning, grounding check, twin context builder and twin generation are
-all implemented and tested. Hosted providers remain deliberately unimplemented.
+Two API decisions worth recording:
+
+- **No `:id` parameter anywhere.** The twin describes the caller and nobody else, so there is no
+  route by which one user could request another's AI-derived profile. The test for this is that a
+  second user's session gets `404` — there is nothing to target.
+- **`regenerate` is a no-op when nothing changed**, returning `200` with `meta.created: false`
+  rather than `201`. A client retrying after a timeout must not fill the version history with
+  duplicates of an unchanged profile, and the status code is what tells it that nothing happened.
+
+### 17.9 Next action - Phase 6
+
+The Human Potential Engine: the 13 dimensions as documented weighted sums of measurable signals, the
+per-dimension `formula` persisted for recomputation, derived confidence, the weak-and-saturating
+academic signal with the Person A / Person B scenario encoded as a test, and multi-label pattern
+recognition with counter-evidence.

@@ -721,9 +721,10 @@ artefact it referenced, and the ledger can be queried by claim without a join.
 | Grounding check | **Delivered.** Resolve → strip → downgrade → reject, with the audit recorded. Pure and exhaustively tested against a model that fabricates |
 | Hosted providers | **Not implemented.** `deepseek`/`nemotron`/`openai` throw a typed internal error. Registered, loudly absent |
 | Twin context builder | **Delivered.** Allow-listed, deterministically ordered, `contextHash`-stable; evidence is scoped by authorship **or** claim ownership |
-| Twin generation service | **Not implemented** — persists the immutable `ai_twins` version |
+| Twin generation | **Delivered.** Immutable versioned snapshot; idempotent by `contextHash`; narrative grounded before persistence; every run on `ai_runs` |
+| HTTP surface | **Not implemented** — no `/api/ai-twin` route exists yet |
 | Human Potential Engine maths | **Not implemented** (Phase 6) |
-| Tests | **285 passing** (+42: 12 grounding, 14 provider/prompt, 16 twin context) |
+| Tests | **295 passing** (+52: 12 grounding, 14 provider/prompt, 16 twin context, 10 twin generation) |
 
 Five decisions worth recording:
 
@@ -753,14 +754,32 @@ duplicates. Two bugs here were caught by tests asserting the *invariant* rather 
 implementation: an `and`/`or` confusion that silently returned no evidence at all, and a confidence
 floor that rated two unchecked links as `MEDIUM`.
 
-### 17.6 Not yet built
+Generation adds three more enforced properties:
 
-Phases 6-14. The **schema** for AI twins, potential assessments, mentorship, opportunities, support,
+- **Idempotent by `contextHash`.** Unchanged data returns the existing current twin and writes
+  nothing — not a new version, and not an `ai_runs` row. Otherwise every page view would look
+  like an AI call that never happened, and "what did this cost?" becomes unanswerable.
+- **Grounded before persisted.** A summary whose only cited references fail to resolve is **not
+  written at all**. Persisting it with the refs stripped would still leave prose asserting
+  something nothing backs. The twin itself still persists, because its structured state is
+  deterministic and true; only the narrative is withheld, and the run is recorded `UNGROUNDED`.
+- **Superseded, never overwritten.** Old versions keep their structured state so "how has my
+  profile changed?" is a diff. The `ai_twins_one_current_uq` partial unique index enforces one
+  current version per user, which is why supersession happens inside the insert transaction.
+
+### 17.7 Not yet built
+
+Phases 6-14. The **schema** for potential assessments, mentorship, opportunities, support,
 notifications, messaging, documents, admin and ops exists and is migrated - but the **services, routes
-and UI do not**. Nothing is stubbed or faked; those routes are absent.
+and UI do not**. Nothing is stubbed or faked; those routes are absent. The AI Twin has a service but
+no HTTP surface yet.
 
-### 17.7 Next action - Phase 5 continued
+### 17.8 Next action - Phase 5 continued
 
-The twin generation service: run `twin.summary`, ground the result, and persist an immutable
-`ai_twins` version with a reused `contextHash` when nothing changed. Then the HTTP surface
-(`GET /api/ai-twin`, regenerate).
+The HTTP surface for the twin: `GET /api/ai-twin` (current version, with rationale and counts),
+`POST /api/ai-twin/regenerate`, and the version list for diffing. Then Phase 6, the Human Potential
+Engine.
+
+Phase 5 is otherwise complete: provider contract, deterministic offline provider, degradation path,
+prompt registry with version pinning, grounding check, twin context builder and twin generation are
+all implemented and tested. Hosted providers remain deliberately unimplemented.

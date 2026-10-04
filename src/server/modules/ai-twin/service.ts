@@ -1,11 +1,24 @@
-import { and, count, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client';
+import { aiRuns, aiTwins, type AiTwinRow } from '../../db/schema/ai';
 import { profiles, users } from '../../db/schema/identity';
 import { education, experiences, goals } from '../../db/schema/profile-content';
 import { projectMilestones, projects } from '../../db/schema/projects';
 import { skills, userSkills } from '../../db/schema/skills';
 import { evidence } from '../../db/schema/trust';
-import { buildTwinContext, type TwinContext, type TwinContextInput } from './context';
+import { AppError } from '../../lib/errors';
+import { heuristicResponseSchemas } from '../ai/heuristic-provider';
+import { groundClaims, type AllowedEvidence } from '../ai/grounding';
+import { getPrompt } from '../ai/prompts';
+import { runPrompt } from '../ai/service';
+import type { TrustStatus } from '../verification/status';
+import {
+  buildTwinContext,
+  deriveContextConfidence,
+  isVerified,
+  type TwinContext,
+  type TwinContextInput,
+} from './context';
 
 /**
  * Assembling the twin's input from the database.
@@ -193,6 +206,283 @@ async function loadOwnedEvidence(
     })
     .from(evidence)
     .where(and(or(...alternatives), isNull(evidence.revokedAt)));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Generation                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Twin generation.
+ *
+ * The twin is an **immutable, versioned snapshot**, not a live object. That is what makes
+ * "how has my profile changed?" answerable as a diff, lets any insight be traced to the
+ * exact twin version that produced it, and allows regeneration to be idempotent.
+ *
+ * Three properties are enforced here rather than left to the caller:
+ *
+ *  1. **Idempotence by `contextHash`.** If the inputs have not changed, the existing
+ *     current twin is returned and no new version is written. Without this, every page
+ *     view would append a version and the history would become noise.
+ *  2. **Grounding before persistence.** The narrative is run through `groundClaims()`
+ *     and only resolved claims are stored. A summary that fails grounding is *not*
+ *     written with a sanitised version of itself — the twin is persisted with its
+ *     structured, deterministic state and the run is flagged, because a persisted
+ *     narrative is read by people who will not see that it degraded.
+ *  3. **Audit for every run**, including ones that produced nothing, because "the AI said
+ *     nothing" is itself a result worth being able to inspect.
+ */
+
+export interface GenerateTwinOptions {
+  /** Reuse the current twin when `contextHash` matches. Default true. */
+  reuseUnchanged?: boolean;
+  requestId?: string | undefined;
+}
+
+/**
+ * Generate (or reuse) a user's AI Twin.
+ *
+ * `structuredState` is deterministic and derived; `summary`/`headline` are narrative and
+ * may come from a model. Keeping them apart is deliberate — the narrative can be
+ * regenerated with a different model later without losing the facts, and the facts remain
+ * explainable when no model is available at all.
+ */
+export async function generateTwin(
+  db: Db,
+  userId: string,
+  options: GenerateTwinOptions = {},
+): Promise<{ twin: AiTwinRow; created: boolean; degraded: boolean }> {
+  const context = await buildTwinContextForUser(db, userId);
+  const confidence = deriveContextConfidence(context);
+  const structuredState = toStructuredState(context, confidence);
+
+  const [current] = await db
+    .select()
+    .from(aiTwins)
+    .where(and(eq(aiTwins.userId, userId), isNull(aiTwins.supersededAt)))
+    .limit(1);
+
+  if (current && options.reuseUnchanged !== false && current.contextHash === context.contextHash) {
+    return { twin: current, created: false, degraded: current.degraded };
+  }
+
+  const narrative = await composeNarrative(db, userId, context);
+
+  const [versionRows] = await db
+    .select({ max: sql<number>`coalesce(max(${aiTwins.version}), 0)` })
+    .from(aiTwins)
+    .where(eq(aiTwins.userId, userId));
+  const nextVersion = Number(versionRows?.max ?? 0) + 1;
+
+  const inserted = await db.transaction(async (tx) => {
+    // Supersede first, inside the transaction: the partial unique index allows only one
+    // current twin per user, so this ordering is what prevents a concurrent generation
+    // from leaving two current versions.
+    if (current) {
+      await tx
+        .update(aiTwins)
+        .set({ supersededAt: new Date() })
+        .where(eq(aiTwins.id, current.id));
+    }
+
+    const [row] = await tx
+      .insert(aiTwins)
+      .values({
+        userId,
+        version: nextVersion,
+        contextHash: context.contextHash,
+        headline: narrative.headline,
+        summary: narrative.summary,
+        structuredState,
+        evidenceCount: context.counts.evidence,
+        verifiedEvidenceCount: context.counts.verifiedEvidence,
+        dataCompleteness: context.profile.profileCompletionPercent,
+        confidence,
+        provider: narrative.provider,
+        model: narrative.model,
+        degraded: narrative.degraded,
+      })
+      .returning();
+
+    return row;
+  });
+
+  if (!inserted) throw AppError.internal('Failed to persist AI twin');
+
+  return { twin: inserted, created: true, degraded: narrative.degraded };
+}
+
+/**
+ * The deterministic, machine-derived half of the twin.
+ *
+ * Every field here is computable from persisted data, so the UI can always render "why"
+ * without re-running any model. This is the part that survives a provider outage.
+ */
+function toStructuredState(
+  context: TwinContext,
+  confidence: 'LOW' | 'MEDIUM' | 'HIGH',
+): Record<string, unknown> {
+  return {
+    counts: context.counts,
+    // Explicitly not called "potential" or "score": these are counts of recorded facts.
+    profileCompleteness: context.profile.profileCompletionPercent,
+    derivedConfidence: confidence,
+    verifiedRatio:
+      context.counts.evidence === 0
+        ? 0
+        : Math.round((context.counts.verifiedEvidence / context.counts.evidence) * 100),
+    activeProjectIds: context.projects.filter((project) => !project.isArchived).map((p) => p.id),
+    verifiedSkillNames: context.skills
+      .filter((skill) => isVerified(skill.verificationStatus))
+      .map((skill) => skill.name),
+    goalTitles: context.goals.map((goal) => goal.title),
+    contextHash: context.contextHash,
+  };
+}
+
+interface NarrativeResult {
+  headline: string | null;
+  summary: string | null;
+  provider: string;
+  model: string;
+  degraded: boolean;
+  /** Claims that failed grounding, recorded on the run rather than silently dropped. */
+  rejectedClaims: number;
+  refsProposed: number;
+}
+
+/**
+ * Run the summary prompt and ground the result.
+ *
+ * The allowed evidence set handed to grounding is built from the *context's* evidence,
+ * not from whatever the model returned — that is the entire point of the check.
+ */
+async function composeNarrative(
+  db: Db,
+  userId: string,
+  context: TwinContext,
+): Promise<NarrativeResult> {
+  const allowed: AllowedEvidence[] = context.evidence.map((fact) => ({
+    ref: fact.id,
+    label: fact.label,
+    detail: fact.detail,
+    verificationStatus: fact.verificationStatus as TrustStatus,
+  }));
+
+  const completion = await runPrompt(
+    'twin.summary',
+    heuristicResponseSchemas['twin.summary'],
+    {
+      task: 'summarize',
+      input: {
+        evidence: allowed.map(({ ref, label, detail }) => ({ ref, label, detail })),
+        profile: [
+          `Headline: ${context.profile.headline ?? 'none'}`,
+          `Bio: ${context.profile.bio ?? 'none'}`,
+          `Projects: ${context.counts.projects}`,
+          `Skills: ${context.counts.skills}`,
+        ].join('\n'),
+      },
+    },
+  );
+
+  const summary = completion.data;
+
+  // Grounding is applied to whatever refs the provider produced, resolved against the
+  // context's evidence. This is not a formality: it is what stops a hosted model from
+  // citing a document that was never in its context, and it runs identically for the
+  // offline provider so the two paths cannot diverge.
+  const grounded = groundClaims(
+    [
+      {
+        evidence: summary.evidenceRefs.map((ref) => ({ ref, label: ref })),
+        confidence: summary.confidence,
+      },
+    ],
+    allowed,
+  );
+
+  const survivingRefs = grounded.value[0]?.evidence.map((cited) => cited.ref) ?? [];
+  // A summary whose only support was fabricated is not written at all. Persisting it with
+  // the refs stripped would still leave the prose asserting something nothing backs.
+  const ungrounded = summary.evidenceRefs.length > 0 && survivingRefs.length === 0;
+
+  await recordRun(db, {
+    userId,
+    provider: completion.provider,
+    model: completion.model,
+    // UNGROUNDED outranks DEGRADED here: a run that cited nothing real is a correctness
+    // problem, not a quality problem, and the two must not share a status.
+    status: ungrounded
+      ? 'UNGROUNDED'
+      : completion.degraded
+        ? 'DEGRADED'
+        : 'SUCCESS',
+    latencyMs: completion.latencyMs,
+    refsProposed: summary.evidenceRefs.length,
+    refsResolved: survivingRefs.length,
+    claimsRejected: grounded.audit.claimsRejected,
+  });
+
+  return {
+    // The narrative is dropped when it cited nothing resolvable. The twin still persists,
+    // because its structured state is deterministic and true; only the prose is withheld.
+    headline: ungrounded ? null : summary.headline,
+    summary: ungrounded ? null : summary.summary,
+    provider: completion.provider,
+    model: completion.model,
+    degraded: completion.degraded || ungrounded,
+    rejectedClaims: grounded.audit.claimsRejected,
+    refsProposed: summary.evidenceRefs.length,
+  };
+}
+
+/** Append to the AI telemetry ledger. Runs that produced nothing are still recorded. */
+async function recordRun(
+  db: Db,
+  input: {
+    userId: string;
+    provider: string;
+    model: string;
+    status: 'SUCCESS' | 'DEGRADED' | 'UNGROUNDED';
+    latencyMs: number;
+    refsProposed: number;
+    refsResolved: number;
+    claimsRejected: number;
+  },
+): Promise<void> {
+  const prompt = getPrompt('twin.summary');
+  await db.insert(aiRuns).values({
+    userId: input.userId,
+    provider: input.provider,
+    model: input.model,
+    promptKey: prompt.key,
+    promptVersion: String(prompt.version),
+    status: input.status,
+    latencyMs: input.latencyMs,
+    refsProposed: input.refsProposed,
+    refsResolved: input.refsResolved,
+    claimsRejected: input.claimsRejected,
+  });
+}
+
+/** The user's current twin, or `null` if none has been generated. */
+export async function getCurrentTwin(db: Db, userId: string): Promise<AiTwinRow | null> {
+  const [row] = await db
+    .select()
+    .from(aiTwins)
+    .where(and(eq(aiTwins.userId, userId), isNull(aiTwins.supersededAt)))
+    .limit(1);
+  return row ?? null;
+}
+
+/** Version history, newest first — the diff source for "how have I changed?". */
+export async function listTwinVersions(db: Db, userId: string): Promise<AiTwinRow[]> {
+  return db
+    .select()
+    .from(aiTwins)
+    .where(eq(aiTwins.userId, userId))
+    .orderBy(desc(aiTwins.version));
 }
 
 /** Milestone totals per project, in one grouped query rather than N round-trips. */

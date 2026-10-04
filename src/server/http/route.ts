@@ -3,7 +3,7 @@ import { type NextResponse } from 'next/server';
 import type { z, ZodType } from 'zod';
 import { getDb } from '../db/client';
 import type { AuthContext } from '../auth/policy';
-import { assertCan } from '../auth/policy';
+import { assertCan, hasAnyCapability } from '../auth/policy';
 import { getRequestContext } from '../auth/session';
 import { AppError } from '../lib/errors';
 import { contextLogger, LOG_EVENTS } from '../lib/logger';
@@ -45,6 +45,19 @@ export interface CapabilityGate {
   capability: Parameters<typeof assertCan>[1];
 }
 
+/**
+ * A gate satisfied by holding **any** of several capabilities.
+ *
+ * Needed where two roles can legitimately perform the same action. Organization
+ * reviewers hold `verification:review:own-org` while mentors hold
+ * `verification:review`; gating on either one alone would lock the other role out of
+ * the feature its role exists for. The service still applies the narrower scope, so
+ * widening the gate here does not widen what an organization may actually decide.
+ */
+export interface AnyCapabilityGate {
+  anyOf: Parameters<typeof assertCan>[1][];
+}
+
 /** The shape handlers must have. */
 type RouteHandler<TParams, TResult> = (
   args: RouteArgs<TParams>,
@@ -77,7 +90,7 @@ type DefaultParams = Record<string, never>;
 
 export interface BaseRouteOptions {
   /** Require an authenticated session. */
-  auth?: boolean | CapabilityGate;
+  auth?: boolean | CapabilityGate | AnyCapabilityGate;
   /** Rate-limit class. Defaults are chosen from the method. */
   rateLimit?: RateLimitClass;
   /** Skip CSRF for endpoints that cannot be CSRF'd (e.g. webhook signature auth). */
@@ -128,7 +141,15 @@ export function defineRoute(
       const gate = typeof options.auth === 'object' ? options.auth : null;
       const requiresAuth = options.auth === true || gate !== null;
       if (requiresAuth && !auth) throw AppError.unauthenticated();
-      if (gate && auth) assertCan(auth, gate.capability);
+      if (gate && auth) {
+        if ('anyOf' in gate) {
+          if (!hasAnyCapability(auth, gate.anyOf)) {
+            throw AppError.forbidden(`Requires one of: ${gate.anyOf.join(', ')}`);
+          }
+        } else {
+          assertCan(auth, gate.capability);
+        }
+      }
 
       if (auth && (auth.status === 'SUSPENDED' || auth.status === 'BANNED')) {
         throw AppError.forbidden(`Account is ${auth.status.toLowerCase()}`);

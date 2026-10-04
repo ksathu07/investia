@@ -459,6 +459,14 @@ export interface VerificationActor {
   isAdmin: boolean;
   canReview?: boolean;
   /**
+   * `verification:review:own-org` — the narrower organization capability.
+   *
+   * Kept distinct from `canReview` because the two imply different scopes, and
+   * collapsing them would let an organization decide for people it has no standing
+   * with. What each is *allowed to decide* is resolved from `roles`, not from here.
+   */
+  canReviewOwnOrg?: boolean;
+  /**
    * The actor's roles.
    *
    * Present so a decision can check that the reviewer is entitled to speak for the
@@ -470,8 +478,14 @@ export interface VerificationActor {
   roles?: readonly RoleCode[];
 }
 
+/**
+ * Who may review at all.
+ *
+ * Organizations hold the narrower `verification:review:own-org`, so both count. What
+ * each may then *decide* is a separate question answered by `allowedReviewMethods`.
+ */
 export function canReviewClaims(actor: VerificationActor): boolean {
-  return actor.isAdmin || actor.canReview === true;
+  return actor.isAdmin || actor.canReview === true || actor.canReviewOwnOrg === true;
 }
 
 /**
@@ -696,11 +710,18 @@ export async function refreshEvidenceTrust(db: Db, evidenceId: string): Promise<
  */
 export async function revokeVerificationRecord(
   db: Db,
-  admin: VerificationActor,
+  reviewer: VerificationActor,
   recordId: string,
   reason: string,
   meta: { requestId?: string | undefined } = {},
 ): Promise<void> {
+  // Defence in depth: the route requires the capability, but the service must not
+  // depend on its caller remembering to check. Revocation lowers somebody's trust,
+  // which is exactly the action that must never be reachable by accident.
+  if (!canReviewClaims(reviewer)) {
+    throw AppError.forbidden('Revoking a verification requires verification:review');
+  }
+
   const [record] = await db
     .select()
     .from(verificationRecords)
@@ -711,12 +732,12 @@ export async function revokeVerificationRecord(
 
   await db
     .update(verificationRecords)
-    .set({ revokedAt: new Date(), revokedBy: admin.userId })
+    .set({ revokedAt: new Date(), revokedBy: reviewer.userId })
     .where(eq(verificationRecords.id, recordId));
 
   await writeAuditLog(db, {
     action: AUDIT_ACTIONS.VERIFICATION_DECIDED,
-    actorId: admin.userId,
+    actorId: reviewer.userId,
     requestId: meta.requestId,
     targetType: record.subjectType,
     targetId: record.subjectId,
@@ -725,7 +746,9 @@ export async function revokeVerificationRecord(
   });
 
   await db.insert(moderationActions).values({
-    adminId: admin.userId,
+    // The column is named `admin_id` because a moderation row is by definition a
+    // privileged action, but the actor may be a mentor reviewer rather than an admin.
+    adminId: reviewer.userId,
     targetUserId: await ownerOfClaim(db, record.subjectType, record.subjectId),
     action: 'VERIFICATION_REVOKED',
     reason,

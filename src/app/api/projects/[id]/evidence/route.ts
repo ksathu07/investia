@@ -5,7 +5,7 @@ import { dataResponse } from '@/server/http/respond';
 import { isSuperuser } from '@/server/auth/policy';
 import { projectIdParamSchema } from '@/server/modules/projects/schemas';
 import { projectMilestones } from '@/server/db/schema/projects';
-import { createEvidenceSchema } from '@/server/modules/verification/schemas';
+import { createProjectEvidenceSchema } from '@/server/modules/verification/schemas';
 import { createEvidence, getClaimTrust } from '@/server/modules/verification/service';
 
 export const runtime = 'nodejs';
@@ -54,10 +54,11 @@ const getRoute = defineRoute(
 const postRoute = defineRoute(
   { operationId: 'projects.evidence.create', auth: requires('verification:submit'), params: projectIdParamSchema },
   async ({ auth, db, request, params, requestId }) => {
-    const body = await validateJsonBody(createEvidenceSchema.extend({ subjectId: projectIdParamSchema.shape.id }), request);
+    // `subjectType`/`subjectId` are absent from the body schema entirely: the path is
+    // authoritative for the project, so a body claiming a different subject is a 422
+    // rather than a silent mismatch.
+    const body = await validateJsonBody(createProjectEvidenceSchema, request);
 
-    // The path is authoritative for the project; a body `subjectId` for a different
-    // project would otherwise be an easy way to mislabel evidence.
     const row = await createEvidence(
       db,
       { userId: auth.userId, isAdmin: isSuperuser(auth) },

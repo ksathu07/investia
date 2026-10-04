@@ -664,7 +664,7 @@ built and executed.
 | Revocation | Approvals and evidence are revocable; the derived level falls back automatically because it is computed rather than incremented |
 | Cached statuses | Claim `verification_status` columns are recomputed by `refreshClaimTrust()` - the only writer - so they cannot be edited into a lie |
 | Endpoints | 4 live routes (evidence, submissions, submission, revoke) plus `GET|POST /api/projects/:id/evidence` |
-| Tests | **223 passing** (+53 this phase: 22 ladder unit, 31 verification integration) |
+| Tests | **243 passing** (+73 this phase: 22 ladder unit, 31 verification integration, 20 verification API) |
 
 **Bugs found by the tests during this phase and fixed:**
 
@@ -690,8 +690,21 @@ dangerous failure. Each is now covered by a test that fails against the old code
 
 The two structural lessons, recorded because they will recur: a *cache* that is written from a
 derived value must be written **per entity**, never broadcast to siblings; and a *permission* has
-two halves - what the action can do, and who may perform it - and validating only one leaves the
+two halves — what the action can do, and who may perform it — and validating only one leaves the
 system open.
+
+**Three more, found by adding the API-level tests.** The service layer was correct on all three;
+the failures were in the HTTP layer above it, which is precisely what service tests cannot see:
+
+| Bug | Impact |
+| --- | --- |
+| `POST /api/projects/:id/evidence` used `.extend()` on a refined Zod schema | **The endpoint was 100% broken** — every request returned 500. Zod 4 refuses to extend a schema carrying a refinement, so the failure was at import-adjacent runtime, not validation |
+| The decide route gated on `verification:review` only | **Organizations could never record a decision.** They hold `verification:review:own-org`, so the top of the trust ladder — `ORGANIZATION_VERIFIED` — was unreachable through the API. Added an `anyOf` gate; an admin-only or mentor-only gate would each have silently disabled a core feature |
+| `revokeVerificationRecord` relied entirely on its route for authorization | Any future caller reaching the service directly could lower another person's trust. Now checks `canReview` itself, defence in depth |
+
+The `.extend()` bug is the argument for route-level tests in one line: the handler was exercised
+by the type checker, by lint, and by the build, and was still completely non-functional. Only
+sending it a request found that.
 
 A schema change accompanied the fix: `verification_records` now carries `subject_type` + `subject_id`
 and a **nullable** `evidence_id`. This is a better model - a ledger entry survives deletion of the

@@ -48,32 +48,69 @@ const evidenceUrlSchema = z
  * integrations — a self-declared strength would be exactly the kind of invented
  * signal this platform exists to eliminate.
  */
-export const createEvidenceSchema = z
-  .object({
-    subjectType: subjectTypeSchema,
-    subjectId: z.string().uuid('Invalid subject reference'),
-    title: z.string().trim().min(2).max(200),
-    detail: z.string().trim().max(4000).nullish(),
-    excerpt: z.string().trim().max(4000).nullish(),
-    sourceType: sourceTypeSchema.default('USER_INPUT'),
-    sourceRef: z.string().trim().max(500).nullish(),
-    artifactUrl: evidenceUrlSchema.nullish(),
-    documentId: z.string().uuid().nullish(),
-    metricKey: z.string().trim().max(64).nullish(),
-    metricValue: z.string().trim().max(64).nullish(),
-    capturedAt: z.string().datetime({ offset: true }).optional(),
-    expiresAt: z.string().datetime({ offset: true }).nullish(),
-  })
-  .strict()
-  .refine(
-    (value) =>
-      !value.capturedAt ||
-      !value.expiresAt ||
-      new Date(value.expiresAt) > new Date(value.capturedAt),
-    { path: ['expiresAt'], message: 'expiresAt must be after capturedAt' },
+/**
+ * Shared shape, kept refinement-free so variants can be derived from it.
+ *
+ * Zod 4 refuses to `.extend()` or `.omit()` a schema that carries a refinement, so the
+ * `expiresAt > capturedAt` rule lives in a helper applied *after* the shape is built.
+ */
+const createEvidenceShape = z.object({
+  subjectType: subjectTypeSchema,
+  subjectId: z.string().uuid('Invalid subject reference'),
+  title: z.string().trim().min(2).max(200),
+  detail: z.string().trim().max(4000).nullish(),
+  excerpt: z.string().trim().max(4000).nullish(),
+  sourceType: sourceTypeSchema.default('USER_INPUT'),
+  sourceRef: z.string().trim().max(500).nullish(),
+  artifactUrl: evidenceUrlSchema.nullish(),
+  documentId: z.string().uuid().nullish(),
+  metricKey: z.string().trim().max(64).nullish(),
+  metricValue: z.string().trim().max(64).nullish(),
+  capturedAt: z.string().datetime({ offset: true }).optional(),
+  expiresAt: z.string().datetime({ offset: true }).nullish(),
+});
+
+/** Evidence is only meaningful over a valid window: it cannot expire before it existed. */
+function hasValidWindow(value: {
+  capturedAt?: string | undefined;
+  expiresAt?: string | null | undefined;
+}): boolean {
+  return (
+    !value.capturedAt ||
+    !value.expiresAt ||
+    new Date(value.expiresAt) > new Date(value.capturedAt)
   );
+}
+
+const VALIDITY_WINDOW = {
+  path: ['expiresAt'],
+  message: 'expiresAt must be after capturedAt',
+};
+
+function withValidityWindow<T extends z.ZodType>(schema: T) {
+  return schema.refine(
+    (value) => hasValidWindow(value as { capturedAt?: string; expiresAt?: string | null }),
+    VALIDITY_WINDOW,
+  );
+}
+
+export const createEvidenceSchema = withValidityWindow(createEvidenceShape.strict());
 
 export type CreateEvidenceInput = z.infer<typeof createEvidenceSchema>;
+
+/**
+ * Evidence attached to a project, where the subject comes from the path.
+ *
+ * `subjectType` and `subjectId` are **removed** rather than overwritten: the project
+ * id in the URL is authoritative, and accepting the same fact from the body invites a
+ * request that labels evidence for one project while attaching it to another. Being
+ * absent rather than ignored means a mismatched body is a `422` the client can see.
+ */
+export const createProjectEvidenceSchema = withValidityWindow(
+  createEvidenceShape.omit({ subjectType: true, subjectId: true }).strict(),
+);
+
+export type CreateProjectEvidenceInput = z.infer<typeof createProjectEvidenceSchema>;
 
 /**
  * Request verification of a claim.

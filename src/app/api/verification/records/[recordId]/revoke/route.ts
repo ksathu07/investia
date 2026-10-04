@@ -1,7 +1,7 @@
 import { defineRoute, handlerFor, requires } from '@/server/http/route';
 import { validateJsonBody } from '@/server/http/validate';
 import { dataResponse, noContentResponse } from '@/server/http/respond';
-import { isSuperuser } from '@/server/auth/policy';
+import { hasCapability, isSuperuser } from '@/server/auth/policy';
 import { revokeVerificationSchema, recordIdParamSchema } from '@/server/modules/verification/schemas';
 import { revokeVerificationRecord } from '@/server/modules/verification/service';
 
@@ -30,7 +30,12 @@ const route = defineRoute(
     const body = await validateJsonBody(revokeVerificationSchema, request);
     await revokeVerificationRecord(
       db,
-      { userId: auth.userId, isAdmin: isSuperuser(auth) },
+      {
+        userId: auth.userId,
+        isAdmin: isSuperuser(auth),
+        canReview: hasCapability(auth, 'verification:review'),
+        roles: auth.roles,
+      },
       params.recordId,
       body.reason,
       { requestId },

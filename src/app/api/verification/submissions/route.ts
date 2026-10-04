@@ -7,7 +7,12 @@ import {
   listSubmissionsQuerySchema,
   submitVerificationSchema,
 } from '@/server/modules/verification/schemas';
-import { listSubmissions, submitVerification } from '@/server/modules/verification/service';
+import {
+  canReviewClaims,
+  listSubmissions,
+  submitVerification,
+  type VerificationActor,
+} from '@/server/modules/verification/service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,21 +29,25 @@ const getRoute = defineRoute(
   { operationId: 'verification.submissions.list', auth: requires('verification:read') },
   async ({ auth, db, request }) => {
     const query = validateQuery(listSubmissionsQuerySchema, request);
-    // A reviewer is anyone holding verification:review — most are mentors, not admins.
-    const reviewer = {
+    // A reviewer is anyone holding either reviewer capability — most are mentors, not
+    // admins, and an organization member reviewing its own former employee is a
+    // legitimate reviewer too.
+    const reviewer: VerificationActor = {
       userId: auth.userId,
       isAdmin: isSuperuser(auth),
       canReview: hasCapability(auth, 'verification:review'),
+      canReviewOwnOrg: hasCapability(auth, 'verification:review:own-org'),
+      roles: auth.roles,
     };
 
-    // The queue is only meaningful for a reviewer. Without this check a caller could
+    // The queue is only meaningful to a reviewer. Without this check a caller could
     // enumerate other people's claims just by flipping a query parameter.
-    if (query.scope === 'queue' && !reviewer.canReview && !reviewer.isAdmin) {
+    if (query.scope === 'queue' && !canReviewClaims(reviewer)) {
       return dataResponse(
         {
           error: {
             code: 'FORBIDDEN',
-            message: 'Queue access requires verification:review',
+            message: 'Queue access requires a verification reviewer capability',
           },
         },
         403,

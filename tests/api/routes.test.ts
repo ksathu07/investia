@@ -32,6 +32,21 @@ import { GET as publicProfileRoute } from '@/app/api/profiles/[handle]/route';
 import { GET as projectGetRoute, PATCH as projectPatchRoute } from '@/app/api/projects/[id]/route';
 import { GET as projectsListRoute, POST as projectsCreateRoute } from '@/app/api/projects/route';
 import { GET as skillsRoute } from '@/app/api/skills/route';
+import {
+  GET as projectEvidenceGetRoute,
+  POST as projectEvidencePostRoute,
+} from '@/app/api/projects/[id]/evidence/route';
+import { GET as evidenceListRoute } from '@/app/api/verification/evidence/route';
+import {
+  GET as submissionsListRoute,
+  POST as submissionsCreateRoute,
+} from '@/app/api/verification/submissions/route';
+import {
+  GET as submissionGetRoute,
+  POST as submissionWithdrawRoute,
+  PUT as submissionDecideRoute,
+} from '@/app/api/verification/submissions/[id]/route';
+import { POST as recordRevokeRoute } from '@/app/api/verification/records/[recordId]/revoke/route';
 import { seedReferenceData } from '../../scripts/seed-reference';
 import { ensureSchema, getDb } from '../setup/server';
 import { buildRequest, ORIGIN, registerAndLogin, TestSession } from './harness';
@@ -50,6 +65,16 @@ beforeAll(async () => {
   const db = await getDb();
   await seedReferenceData(db);
 });
+
+/**
+ * A reviewer who is also a talent user.
+ *
+ * Mentors do not hold `projects:write:own`, so a mentor-only session cannot own a claim
+ * to submit. Roles are additive, so registering with both is how a real mentor who also
+ * maintains a profile is modelled.
+ */
+const signedInReviewer = (role: 'MENTOR' | 'ORGANIZATION'): Promise<TestSession> =>
+  registerAndLogin(registerRoute, loginRoute, sessionRoute, { roles: ['TALENT', role] });
 
 /** A session with a CSRF cookie already primed, as a real browser would have. */
 const primed = async (): Promise<TestSession> => {
@@ -422,5 +447,478 @@ describe('skills taxonomy', () => {
     const response = await skillsRoute(new Request(`${ORIGIN}/api/skills?q=python`));
     const body = await response.json();
     expect(body.data.map((s: { slug: string }) => s.slug)).toContain('python');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Verification API                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * These exercise the verification surface through real handlers, because the
+ * properties at stake — queue visibility, CSRF, capability enforcement — live in the
+ * HTTP pipeline, not the service. A service-level test cannot catch a route that
+ * forgets to pass the reviewer's roles through.
+ */
+
+const params = (record: Record<string, string>) => ({ params: Promise.resolve(record) });
+
+/** A project owned by the session's user, which is what evidence attaches to. */
+const createOwnedProject = async (session: TestSession): Promise<string> => {
+  const created = await projectsCreateRoute(
+    buildRequest('POST', '/api/projects', {
+      session,
+      body: { title: `Evidence Host ${randomUUID().slice(0, 6)}` },
+    }),
+    params({}),
+  );
+  expect(created.status).toBe(201);
+  return (await created.json()).data.id as string;
+};
+
+const attachEvidence = async (session: TestSession, projectId: string) => {
+  const response = await projectEvidencePostRoute(
+    buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+      session,
+      body: { title: 'Deployment log', sourceType: 'DOCUMENT' },
+    }),
+    params({ id: projectId }),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { data: { id: string } }).data;
+};
+
+const requestVerification = async (session: TestSession, subjectId: string) => {
+  const response = await submissionsCreateRoute(
+    buildRequest('POST', '/api/verification/submissions', {
+      session,
+      body: { subjectType: 'PROJECT', subjectId },
+    }),
+    params({}),
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { data: { id: string } }).data;
+};
+
+describe('verification: authentication and CSRF', () => {
+  // These go through `buildRequest` rather than a bare `new Request` on purpose: the
+  // harness primes the mocked cookie jar per request, and a bare Request would inherit
+  // the previous test's session — silently turning an anonymous assertion into an
+  // authenticated one.
+  it('rejects an anonymous evidence read', async () => {
+    const response = await evidenceListRoute(
+      buildRequest('GET', '/api/verification/evidence'),
+      params({}),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects an anonymous request for the review queue', async () => {
+    const response = await submissionsListRoute(
+      buildRequest('GET', '/api/verification/submissions?scope=queue'),
+      params({}),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects an unsafe request with no CSRF header', async () => {
+    // The whole point of CSRF: the cookie rides along automatically, so only the
+    // header distinguishes a real submission from a cross-site forgery.
+    const session = await signedIn();
+    const projectId = await createOwnedProject(session);
+
+    const response = await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Forged upload' },
+        csrf: false,
+      }),
+      params({ id: projectId }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('rejects a cross-origin unsafe request', async () => {
+    const session = await signedIn();
+    const projectId = await createOwnedProject(session);
+
+    const response = await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Cross-site write' },
+        origin: 'https://evil.example',
+      }),
+      params({ id: projectId }),
+    );
+    expect(response.status).toBe(403);
+  });
+});
+
+describe('verification: evidence authorization', () => {
+  it("refuses evidence on somebody else's project", async () => {
+    const owner = await signedIn();
+    const stranger = await signedIn();
+    const projectId = await createOwnedProject(owner);
+
+    const response = await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session: stranger,
+        body: { title: 'Corroboration I did not work on' },
+      }),
+      params({ id: projectId }),
+    );
+
+    // 404, not 403: a 403 would confirm that somebody else's project exists.
+    expect(response.status).toBe(404);
+  });
+
+  it('scopes an evidence list to its owner', async () => {
+    const session = await signedIn();
+    const projectId = await createOwnedProject(session);
+    await attachEvidence(session, projectId);
+
+    const mine = await (
+      await evidenceListRoute(
+        buildRequest('GET', '/api/verification/evidence', { session }),
+        params({}),
+      )
+    ).json();
+    expect(mine.data).toHaveLength(1);
+    expect(mine.data[0].title).toBe('Deployment log');
+  });
+
+  it('never accepts a client-assigned verification status', async () => {
+    const session = await signedIn();
+    const projectId = await createOwnedProject(session);
+
+    // `.strict()` must reject the unknown key rather than silently dropping it, so a
+    // client cannot believe it has promoted its own evidence.
+    const response = await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Trust me', verificationStatus: 'ORGANIZATION_VERIFIED' },
+      }),
+      params({ id: projectId }),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('exposes the derived trust view publicly with its rationale', async () => {
+    const session = await signedIn();
+    const projectId = await createOwnedProject(session);
+    await attachEvidence(session, projectId);
+
+    // Readable without a session: the platform's claim is that trust can be explained,
+    // so the explanation travels with the number and needs no account.
+    const response = await projectEvidenceGetRoute(
+      new Request(`${ORIGIN}/api/projects/${projectId}/evidence`),
+      params({ id: projectId }),
+    );
+    expect(response.status).toBe(200);
+
+    const { data } = await response.json();
+    expect(data.project.rationale).toBeTruthy();
+    expect(data.project.evidenceCount).toBe(1);
+    // Unchecked evidence is self-reported, never "verified".
+    expect(data.project.verifiedEvidenceCount).toBe(0);
+  });
+});
+
+describe('verification: review queue visibility', () => {
+  it('refuses the queue to a user without verification:review', async () => {
+    const session = await signedIn();
+    const response = await submissionsListRoute(
+      buildRequest('GET', '/api/verification/submissions?scope=queue', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('gives a mentor the queue', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    await requestVerification(claimant, projectId);
+
+    const mentor = await signedInReviewer('MENTOR');
+    const response = await submissionsListRoute(
+      buildRequest('GET', '/api/verification/submissions?scope=queue', { session: mentor }),
+      params({}),
+    );
+
+    // The mentor-verification model only works if a mentor can actually reach the queue.
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.length).toBeGreaterThan(0);
+  });
+
+  it('hides another user submission from a non-reviewer', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const stranger = await signedIn();
+    const response = await submissionGetRoute(
+      buildRequest('GET', `/api/verification/submissions/${submission.id}`, { session: stranger }),
+      params({ id: submission.id }),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('hides a reviewer own claim from the queue', async () => {
+    const mentor = await signedInReviewer('MENTOR');
+    const projectId = await createOwnedProject(mentor);
+    const own = await requestVerification(mentor, projectId);
+
+    const response = await submissionsListRoute(
+      buildRequest('GET', '/api/verification/submissions?scope=queue', { session: mentor }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.some((r: { id: string }) => r.id === own.id)).toBe(
+      false,
+    );
+  });
+});
+
+describe('verification: decisions through the real pipeline', () => {
+  it('lets a mentor decide, and refuses a talent', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const talent = await signedIn();
+    const refused = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: talent,
+        body: { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(refused.status).toBe(403);
+
+    const mentor = await signedInReviewer('MENTOR');
+    const approved = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: mentor,
+        body: { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(approved.status).toBe(200);
+    expect((await approved.json()).data.decision).toBe('APPROVED');
+
+    const trust = await (
+      await projectEvidenceGetRoute(new Request(`${ORIGIN}/api/projects/${projectId}/evidence`), {
+        params: Promise.resolve({ id: projectId }),
+      })
+    ).json();
+    expect(trust.data.project.status).toBe('MENTOR_VERIFIED');
+  });
+
+  it('refuses a mentor the organization method end to end', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const mentor = await signedInReviewer('MENTOR');
+    const response = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: mentor,
+        body: {
+          decision: 'APPROVED',
+          method: 'ORGANIZATION',
+          resultingStatus: 'ORGANIZATION_VERIFIED',
+        },
+      }),
+      params({ id: submission.id }),
+    );
+
+    // 403 at the route: the mentor's roles are threaded into the actor, so the
+    // authority check fires even though the method is strong enough on its own.
+    expect(response.status).toBe(403);
+
+    const trust = await (
+      await projectEvidenceGetRoute(new Request(`${ORIGIN}/api/projects/${projectId}/evidence`), {
+        params: Promise.resolve({ id: projectId }),
+      })
+    ).json();
+    expect(trust.data.project.status).not.toBe('ORGANIZATION_VERIFIED');
+  });
+
+  it('refuses an organization reviewer the mentor method', async () => {
+    // The mirror image of the previous test, and the one that proves the route really
+    // forwards `auth.roles`. An organization speaks for employment and enrollment,
+    // not for a mentor's judgement on a skill, so `MENTOR` is refused even though the
+    // method itself is strong enough to grant MENTOR_VERIFIED.
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const organization = await signedInReviewer('ORGANIZATION');
+    const response = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: organization,
+        body: { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(response.status).toBe(403);
+
+    // And the same reviewer *can* attest as an organization, which shows the refusal
+    // above is about standing rather than about the reviewer being blocked entirely.
+    const claimant2 = await signedIn();
+    const projectId2 = await createOwnedProject(claimant2);
+    const submission2 = await requestVerification(claimant2, projectId2);
+    const allowed = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission2.id}`, {
+        session: organization,
+        body: {
+          decision: 'APPROVED',
+          method: 'ORGANIZATION',
+          resultingStatus: 'ORGANIZATION_VERIFIED',
+        },
+      }),
+      params({ id: submission2.id }),
+    );
+    expect(allowed.status).toBe(200);
+  });
+
+  it('refuses a self-review end to end', async () => {
+    const mentor = await signedInReviewer('MENTOR');
+    const projectId = await createOwnedProject(mentor);
+    const submission = await requestVerification(mentor, projectId);
+
+    const response = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: mentor,
+        body: { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('requires a stated level for an approval and forbids one on a rejection', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const mentor = await signedInReviewer('MENTOR');
+
+    const noLevel = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: mentor,
+        body: { decision: 'APPROVED', method: 'MENTOR' },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(noLevel.status).toBe(422);
+
+    const rejectionWithLevel = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.id}`, {
+        session: mentor,
+        body: {
+          decision: 'REJECTED',
+          method: 'MENTOR',
+          resultingStatus: 'MENTOR_VERIFIED',
+        },
+      }),
+      params({ id: submission.id }),
+    );
+    expect(rejectionWithLevel.status).toBe(422);
+  });
+
+  it('lets the claimant withdraw an open request', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const submission = await requestVerification(claimant, projectId);
+
+    const response = await submissionWithdrawRoute(
+      buildRequest('POST', `/api/verification/submissions/${submission.id}`, { session: claimant }),
+      params({ id: submission.id }),
+    );
+    expect(response.status).toBe(204);
+
+    const read = await submissionGetRoute(
+      buildRequest('GET', `/api/verification/submissions/${submission.id}`, { session: claimant }),
+      params({ id: submission.id }),
+    );
+    expect((await read.json()).data.status).toBe('WITHDRAWN');
+  });
+});
+
+describe('verification: revocation through the real pipeline', () => {
+  it('refuses revocation without the review capability, then allows it', async () => {
+    const claimant = await signedIn();
+    const projectId = await createOwnedProject(claimant);
+    const artefact = await attachEvidence(claimant, projectId);
+
+    const submission = await (
+      await submissionsCreateRoute(
+        buildRequest('POST', '/api/verification/submissions', {
+          session: claimant,
+          body: { subjectType: 'PROJECT', subjectId: projectId, evidenceId: artefact.id },
+        }),
+        params({}),
+      )
+    ).json();
+
+    const mentor = await signedInReviewer('MENTOR');
+    const decided = await submissionDecideRoute(
+      buildRequest('PUT', `/api/verification/submissions/${submission.data.id}`, {
+        session: mentor,
+        body: { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+      }),
+      params({ id: submission.data.id }),
+    );
+    const recordId = (await decided.json()).data.id as string;
+
+    // Even the claimant cannot revoke an approval: lowering somebody's trust is a
+    // privileged act, never a self-service one.
+    const selfRevoke = await recordRevokeRoute(
+      buildRequest('POST', `/api/verification/records/${recordId}/revoke`, {
+        session: claimant,
+        body: { reason: 'I changed my mind' },
+      }),
+      params({ recordId }),
+    );
+    expect(selfRevoke.status).toBe(403);
+
+    const noReason = await recordRevokeRoute(
+      buildRequest('POST', `/api/verification/records/${recordId}/revoke`, {
+        session: mentor,
+        body: {},
+      }),
+      params({ recordId }),
+    );
+    expect(noReason.status).toBe(422);
+
+    const revoked = await recordRevokeRoute(
+      buildRequest('POST', `/api/verification/records/${recordId}/revoke`, {
+        session: mentor,
+        body: { reason: 'The document turned out to be forged' },
+      }),
+      params({ recordId }),
+    );
+    expect(revoked.status).toBe(204);
+
+    const trust = await (
+      await projectEvidenceGetRoute(new Request(`${ORIGIN}/api/projects/${projectId}/evidence`), {
+        params: Promise.resolve({ id: projectId }),
+      })
+    ).json();
+    expect(trust.data.project.status).not.toBe('MENTOR_VERIFIED');
+    expect(trust.data.project.verifiedEvidenceCount).toBe(0);
+  });
+
+  it('returns 404 for a record that does not exist', async () => {
+    const mentor = await signedInReviewer('MENTOR');
+    const response = await recordRevokeRoute(
+      buildRequest('POST', `/api/verification/records/${randomUUID()}/revoke`, {
+        session: mentor,
+        body: { reason: 'Does not exist' },
+      }),
+      params({ recordId: randomUUID() }),
+    );
+    expect(response.status).toBe(404);
   });
 });

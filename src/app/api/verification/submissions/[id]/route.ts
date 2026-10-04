@@ -34,6 +34,7 @@ const actorOf = (auth: AuthContext): VerificationActor => ({
   userId: auth.userId,
   isAdmin: isSuperuser(auth),
   canReview: hasCapability(auth, 'verification:review'),
+  canReviewOwnOrg: hasCapability(auth, 'verification:review:own-org'),
   // Carried so the service can check that the reviewer is entitled to attest with
   // the method they chose — holding `verification:review` does not make a mentor an
   // organization.
@@ -65,7 +66,10 @@ const withdrawRoute = defineRoute(
 const decideRoute = defineRoute(
   {
     operationId: 'verification.submissions.decide',
-    auth: requires('verification:review'),
+    // Either reviewer capability admits you to the decision endpoint. Gating on
+    // `verification:review` alone would lock organizations out of the one decision
+    // only they can legitimately make — confirming employment or enrollment.
+    auth: { anyOf: ['verification:review', 'verification:review:own-org'] },
     params: verificationIdParamSchema,
   },
   async ({ auth, db, request, params, requestId }) => {

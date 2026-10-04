@@ -1,0 +1,1 @@
+ALTER TABLE "potential_dimension_scores" ALTER COLUMN "score" DROP NOT NULL;

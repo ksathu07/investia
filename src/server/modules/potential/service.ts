@@ -10,6 +10,7 @@ import { AppError } from '../../lib/errors';
 import { weightedProgress } from '../projects/health';
 import { classifyPatterns } from './patterns';
 import { scoreAllDimensions, type DimensionScore, type EngineInput } from './dimensions';
+import { potentialAssessmentResponseSchema, type PotentialAssessmentResponse } from './schemas';
 import { loadEngineInput, snapshotHash } from './signals';
 
 /**
@@ -121,7 +122,9 @@ export async function generateAssessment(
       dimensions.map((dimension) => ({
         assessmentId: row.id,
         dimension: dimension.dimension,
-        score: dimension.score ?? 0,
+        // Null, never 0. Persisting 0 here would turn "not measured" into "measured as
+        // nothing", which is a different and much harsher claim.
+        score: dimension.score,
         confidence: dimension.confidence,
         evidenceCount: dimension.evidenceCount,
         formula: dimension.formula,
@@ -303,6 +306,50 @@ export async function getLatestAssessment(
     .orderBy(desc(potentialAssessments.computedAt))
     .limit(1);
   return row ?? null;
+}
+
+/**
+ * Shape an assessment for the wire.
+ *
+ * Parsed through the Zod contract rather than cast to it, so a payload that no longer
+ * matches what a client is promised fails at the boundary instead of reaching it. That
+ * includes the `isAdvisory` literal: a row that somehow carried `false` would throw here
+ * rather than be served as a verdict.
+ */
+export async function toAssessmentResponse(
+  db: Db,
+  assessment: PotentialAssessmentRow,
+): Promise<PotentialAssessmentResponse> {
+  const dimensions = await loadDimensionScores(db, assessment.id);
+
+  return potentialAssessmentResponseSchema.parse({
+    id: assessment.id,
+    engineVersion: assessment.engineVersion,
+    computedAt: assessment.computedAt.toISOString(),
+    isAdvisory: assessment.isAdvisory,
+    overallConfidence: assessment.overallConfidence,
+    dataCompleteness: assessment.dataCompleteness,
+    patterns: assessment.patterns,
+    trajectory: assessment.trajectory,
+    strengths: assessment.strengths,
+    developmentGaps: assessment.developmentGaps,
+    recommendedNextActions: assessment.recommendedNextActions,
+    dimensions: dimensions.map((dimension) => ({
+      dimension: dimension.dimension,
+      label: dimension.label,
+      score: dimension.score,
+      confidence: dimension.confidence,
+      evidenceCount: dimension.evidenceCount,
+      formula: dimension.formula.map((entry) => ({
+        input: entry.input,
+        rawValue: typeof entry.rawValue === 'number' ? entry.rawValue : null,
+        weight: entry.weight,
+        contribution: entry.contribution,
+      })),
+      reasoning: dimension.reasoning,
+      limitations: dimension.limitations,
+    })),
+  });
 }
 
 export { weightedProgress };

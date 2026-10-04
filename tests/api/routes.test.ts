@@ -35,6 +35,8 @@ import { GET as skillsRoute } from '@/app/api/skills/route';
 import { GET as aiTwinRoute } from '@/app/api/ai-twin/route';
 import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/route';
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
+import { GET as potentialRoute } from '@/app/api/potential/route';
+import { POST as potentialRecomputeRoute } from '@/app/api/potential/recompute/route';
 import {
   GET as projectEvidenceGetRoute,
   POST as projectEvidencePostRoute,
@@ -1088,5 +1090,208 @@ describe('AI Twin API', () => {
       params({}),
     );
     expect(response.status).toBe(404);
+  });
+});
+
+describe('potential assessment API', () => {
+  // The assessment is the most sensitive payload this product produces: a measured profile
+  // of a person. These tests exist to prove at the HTTP layer that it is self-scoped, that
+  // it is always advisory, and that it carries no composite verdict.
+
+  it('returns 404 before anything has been computed', async () => {
+    const session = await signedIn();
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('computes an assessment and returns every dimension with its formula', async () => {
+    const session = await signedIn();
+
+    const created = await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+    expect(created.status).toBe(201);
+    expect((await created.json()).meta.created).toBe(true);
+
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()).data as Record<string, unknown>;
+    expect(body.dimensions).toHaveLength(13);
+    expect(body.isAdvisory).toBe(true);
+    expect(body.overallConfidence).toBe('LOW');
+    expect(Array.isArray(body.patterns)).toBe(true);
+    expect(body.trajectory).toBeDefined();
+  });
+
+  it('never exposes a composite score anywhere in the payload', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session }),
+      params({}),
+    );
+    const data = (await response.json()).data as Record<string, unknown>;
+
+    // A single number about a person is what this product exists to stop producing, so the
+    // wire shape must have no field that could carry one.
+    for (const forbidden of [
+      'overallScore',
+      'potentialScore',
+      'compositeScore',
+      'totalScore',
+      'rank',
+      'successProbability',
+    ]) {
+      expect(data).not.toHaveProperty(forbidden);
+    }
+  });
+
+  it('scores a dimension as null rather than 0 when nothing was measurable', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session }),
+      params({}),
+    );
+    const { data } = (await response.json()) as {
+      data: { dimensions: { dimension: string; score: number | null }[] };
+    };
+
+    // "leadership: 0" for someone who was never asked to lead is a measurement that was
+    // never taken.
+    const leadership = data.dimensions.find((row) => row.dimension === 'leadership');
+    expect(leadership?.score).toBeNull();
+  });
+
+  it('reports INSUFFICIENT_EVIDENCE rather than inventing a pattern', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session }),
+      params({}),
+    );
+    const { data } = (await response.json()) as { data: { patterns: { pattern: string }[] } };
+
+    expect(data.patterns).toHaveLength(1);
+    expect(data.patterns[0]?.pattern).toBe('INSUFFICIENT_EVIDENCE');
+  });
+
+  it('is a no-op on recompute when nothing changed', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const second = await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+    // A retry after a timeout must not append a duplicate assessment.
+    expect(second.status).toBe(200);
+    expect((await second.json()).meta.created).toBe(false);
+  });
+
+  it('recomputes when force is requested', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const forced = await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute?force=true', { session }),
+      params({}),
+    );
+    expect(forced.status).toBe(201);
+  });
+
+  it('never exposes another user assessment', async () => {
+    const owner = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session: owner }),
+      params({}),
+    );
+
+    const stranger = await signedIn();
+    // No id parameter exists, so the only question is whether a session can reach an
+    // assessment it did not generate. It cannot.
+    const response = await potentialRoute(
+      buildRequest('GET', '/api/potential', { session: stranger }),
+      params({}),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('rejects an anonymous request', async () => {
+    const response = await potentialRoute(buildRequest('GET', '/api/potential'), params({}));
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects recompute without the CSRF header', async () => {
+    const session = await signedIn();
+    const response = await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session, csrf: false }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('reflects new evidence in the next assessment', async () => {
+    const session = await signedIn();
+    await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+
+    const project = await projectsCreateRoute(
+      buildRequest('POST', '/api/projects', {
+        session,
+        body: { title: `Assessed ${randomUUID().slice(0, 6)}` },
+      }),
+      params({}),
+    );
+    const { id: projectId } = (await project.json()).data as { id: string };
+    await projectEvidencePostRoute(
+      buildRequest('POST', `/api/projects/${projectId}/evidence`, {
+        session,
+        body: { title: 'Verified artefact' },
+      }),
+      params({ id: projectId }),
+    );
+
+    const next = await potentialRecomputeRoute(
+      buildRequest('POST', '/api/potential/recompute', { session }),
+      params({}),
+    );
+    expect(next.status).toBe(201);
+
+    const { data } = (await next.json()) as {
+      data: { dimensions: { dimension: string; evidenceCount: number }[] };
+    };
+    const projectExecution = data.dimensions.find(
+      (row) => row.dimension === 'project_execution',
+    );
+    expect(projectExecution?.evidenceCount).toBeGreaterThan(0);
   });
 });

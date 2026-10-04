@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–5 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–6 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -8,6 +8,7 @@
 > - Phase 3 (profile, skills, projects, milestones) → §17.3
 > - Phase 4 (evidence + verification trust layer) → §17.4
 > - Phase 5 (AI Twin + AI layer) → §17.5
+> - Phase 6 (Human Potential Engine) → §17.9
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -770,7 +771,7 @@ Generation adds three more enforced properties:
 
 ### 17.7 Not yet built
 
-Phases 6-14. The **schema** for potential assessments, mentorship, opportunities, support,
+Phases 7-14. The **schema** for mentorship, opportunities, support,
 notifications, messaging, documents, admin and ops exists and is migrated - but the **services, routes
 and UI do not**. Nothing is stubbed or faked; those routes are absent.
 
@@ -790,9 +791,43 @@ Two API decisions worth recording:
   rather than `201`. A client retrying after a timeout must not fill the version history with
   duplicates of an unchanged profile, and the status code is what tells it that nothing happened.
 
-### 17.9 Next action - Phase 6
+### 17.9 Phase 6 - Human Potential Engine
 
-The Human Potential Engine: the 13 dimensions as documented weighted sums of measurable signals, the
-per-dimension `formula` persisted for recomputation, derived confidence, the weak-and-saturating
-academic signal with the Person A / Person B scenario encoded as a test, and multi-label pattern
-recognition with counter-evidence.
+| Item | State |
+| --- | --- |
+| 13 dimensions | **Delivered.** Each a documented weighted sum of measurable signals, pure and synchronous |
+| `formula` persistence | **Delivered.** Every input, raw value, weight and contribution stored per dimension |
+| INV-3 academic signal | **Delivered.** One capped (max 6/100), concave input on `technical_capability` and nowhere else |
+| Person A / Person B | **Delivered as tests.** A strong execution record with a 7.1 outranks a thin one with a 9.4 |
+| Pattern recognition | **Delivered.** 9 multi-label patterns with counter-evidence; alphabetical, never ranked |
+| Confidence | **Delivered.** Derived from coverage and verification; overall confidence is the weakest relevant link, not an average |
+| Persistence | **Delivered.** Idempotent by `evidenceSnapshotHash`; `isAdvisory` persisted `true` with no setter |
+| HTTP surface | **Delivered.** `GET /api/potential`, `POST /api/potential/recompute` |
+| Schema guardrails | **Delivered.** INV-5 and INV-7 as tests, not review comments |
+| Tests | **375 passing** (+71 this phase: 22 dimensions, 17 patterns, 13 assessment, 8 guardrails, 11 API) |
+
+Four decisions worth recording:
+
+- **No composite score exists.** There is no `overallPotential` and no function reducing 13
+  dimensions to one number. A test asserts no dimension carries an `overall` or `total` key,
+  and the API response schema has no field that could hold one.
+- **`potential_dimension_scores.score` is nullable.** A dimension with nothing measurable has *no*
+  score; a `NOT NULL` column forced it to `0`, which reports "this person has no leadership"
+  rather than "leadership was never assessed". Migration `0004` drops the constraint.
+- **Overall confidence is the weakest relevant link, not an average.** Averaging would let nine
+  well-measured dimensions hide one that was guessed at — and the dimension somebody relies on is
+  the one that would be hidden.
+- **Project progress reuses `weightedProgress` from project health.** Two definitions of "progress"
+  would make every score on this platform arguable.
+
+A schema test now scans the Drizzle sources with comments and string literals blanked, asserting
+no composite score, no equity/valuation/return column, no probability or forecast column, and no
+storable protected-class attribute. The blanking matters: the forbidden names appear constantly in
+the documentation that explains the rule, so scanning raw source would fail on the prose while
+missing a real column added later.
+
+### 17.10 Next action - Phase 7
+
+Learning journeys and mentorship: `learning_paths`, `mentor_profiles`, `mentor_requests`,
+`mentor_sessions` and `mentor_feedback`. The engine's `developmentGaps` and
+`recommendedNextActions` are the natural input, and Phase 7 must not turn them into prescriptions.

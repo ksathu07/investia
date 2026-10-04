@@ -281,8 +281,16 @@ export const potentialDimensionScores = pgTable(
       .notNull()
       .references(() => potentialAssessments.id, { onDelete: 'cascade' }),
     dimension: potentialDimensionEnum('dimension').notNull(),
-    /** 0..100 evidence-weighted score for THIS dimension only. */
-    score: integer('score').notNull(),
+    /**
+     * 0..100 evidence-weighted score for THIS dimension only.
+     *
+     * Nullable on purpose, and this is load-bearing: a dimension with nothing measurable
+     * has *no* score, and coercing that to `0` would report "this person has no leadership"
+     * when the truth is "leadership was never assessed". `reasoning` and `evidence_count`
+     * say which case applies. The `between 0 and 100` check still holds — it is satisfied
+     * by a null row.
+     */
+    score: integer('score'),
     confidence: confidenceEnum('confidence').notNull().default('LOW'),
     evidenceCount: integer('evidence_count').notNull().default(0),
     /** Exact contribution of every input: full transparency, persisted. */

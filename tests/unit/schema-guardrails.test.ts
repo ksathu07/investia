@@ -62,7 +62,11 @@ describe('INV-5: no composite potential score', () => {
 
   it('stores per-dimension scores only', () => {
     expect(aiSource).toContain("dimension: potentialDimensionEnum('dimension').notNull()");
-    expect(aiSource).toContain("score: integer('score').notNull()");
+    // Nullable, deliberately: a dimension with nothing measurable has *no* score, and a
+    // NOT NULL column would force it to 0 — which reports "no leadership" rather than
+    // "leadership was never assessed".
+    expect(aiSource).toContain("score: integer('score'),");
+    expect(aiSource).toContain("sql`${table.score} is null or ${table.score} between 0 and 100`");
   });
 });
 

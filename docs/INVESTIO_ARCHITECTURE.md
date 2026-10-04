@@ -720,11 +720,12 @@ artefact it referenced, and the ledger can be queried by claim without a join.
 | Prompt registry | **Delivered.** Append-only `promptKey` + `promptVersion`; unknown versions throw rather than serving different text, because silently different text would make stored insights unexplainable while appearing reproducible |
 | Grounding check | **Delivered.** Resolve → strip → downgrade → reject, with the audit recorded. Pure and exhaustively tested against a model that fabricates |
 | Hosted providers | **Not implemented.** `deepseek`/`nemotron`/`openai` throw a typed internal error. Registered, loudly absent |
-| Twin context builder | **Not implemented** |
+| Twin context builder | **Delivered.** Allow-listed, deterministically ordered, `contextHash`-stable; evidence is scoped by authorship **or** claim ownership |
+| Twin generation service | **Not implemented** — persists the immutable `ai_twins` version |
 | Human Potential Engine maths | **Not implemented** (Phase 6) |
-| Tests | **269 passing** (+26: 12 grounding, 14 provider/prompt) |
+| Tests | **285 passing** (+42: 12 grounding, 14 provider/prompt, 16 twin context) |
 
-Three decisions worth recording:
+Five decisions worth recording:
 
 - **`score` requires a named `dimension`.** The schema refuses a score with no axis, because a bare
   number reads as a verdict rather than a measurement. There is deliberately no
@@ -735,6 +736,22 @@ Three decisions worth recording:
 - **Evidence labels come from our data.** A reference may resolve while the model renamed it, so the
   surviving citation takes its label from the allowed record. The UI can never show an invented title
   for a real reference.
+- **The context is an allow-list, enforced twice.** Every query names its columns and every builder
+  field is copied explicitly, so a new column on `users` cannot reach a prompt by existing. There is
+  also deliberately no field that could carry a precise address, and no CGPA — grades belong to the
+  Phase 6 engine's weak saturating input, not to narrative context where a model would over-weight
+  them.
+- **Evidence is scoped by authorship *or* claim ownership.** `evidence.user_id` is the *author*, not
+  the subject's owner, so filtering on authorship alone would hide a mentor's corroboration from the
+  person it concerns. This is the same distinction that made evidence ownership non-enforceable in
+  the database in Phase 4, so it is resolved in code here too.
+
+The determinism requirement is what makes the rest work: `contextHash` is computed over sorted keys
+and sorted rows, with `JSON.stringify`'s insertion-order dependence removed. Identical data must
+produce an identical hash, or every rebuild looks like a change and the version history fills with
+duplicates. Two bugs here were caught by tests asserting the *invariant* rather than the
+implementation: an `and`/`or` confusion that silently returned no evidence at all, and a confidence
+floor that rated two unchecked links as `MEDIUM`.
 
 ### 17.6 Not yet built
 
@@ -744,6 +761,6 @@ and UI do not**. Nothing is stubbed or faked; those routes are absent.
 
 ### 17.7 Next action - Phase 5 continued
 
-The twin context builder (redacted, allow-listed, `context_hash`-stable) and the twin generation
-service that runs a prompt, grounds the result and persists an immutable `ai_twins` version. This is
-the first consumer of the layer built above.
+The twin generation service: run `twin.summary`, ground the result, and persist an immutable
+`ai_twins` version with a reused `contextHash` when nothing changed. Then the HTTP surface
+(`GET /api/ai-twin`, regenerate).

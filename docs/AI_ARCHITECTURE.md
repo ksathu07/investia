@@ -3,9 +3,12 @@
 The AI layer reduces uncertainty using evidence. It does **not** predict futures, and the
 difference is enforced in code, not just documented.
 
-> **Implementation status:** the provider abstraction, guardrails and grounding contract are
-> designed and specified. The prompt registry, the Human Potential Engine maths and the AI modules
-> are Phase 5–6 work and are **not implemented yet**. Nothing below is claimed as working code.
+> **Implementation status (Phase 5, partial):** the `AIProvider` contract, the prompt registry with
+> version pinning, the deterministic `HeuristicProvider`, provider selection with degradation, and the
+> grounding check are **implemented and tested** (26 tests). The Human Potential Engine maths, the twin
+> context builder, document extraction and the hosted providers are **not implemented** — a hosted
+> provider raises a typed internal error rather than pretending to work. Nothing unimplemented is
+> claimed as working below.
 
 ---
 
@@ -37,9 +40,9 @@ interface AIProvider {
 | Provider | Transport | Notes |
 | --- | --- | --- |
 | `heuristic` | none | **Deterministic, offline, no API key.** Computes results from the same inputs the LLM would be given. The platform is fully functional and testable with this provider alone. |
-| `deepseek` | OpenAI-compatible | Cost-efficient reasoning tasks |
-| `nemotron` | NVIDIA NIM, OpenAI-compatible | Alternative hosted reasoning model |
-| `openai` | OpenAI | Reference implementation for the interface |
+| `deepseek` | OpenAI-compatible | Cost-efficient reasoning tasks. **Phase 5: interface registered, client not implemented** — it throws a typed error rather than returning a fake result. |
+| `nemotron` | NVIDIA NIM, OpenAI-compatible | Alternative hosted reasoning model. Same status. |
+| `openai` | OpenAI | Reference implementation for the interface. Same status. |
 
 Selected by `AI_PROVIDER`, with per-task overrides via `AI_TASK_MODEL_JSON` so cheap models handle
 summarisation while stronger models handle reasoning. **Secrets are read server-side only; no
@@ -47,6 +50,29 @@ summarisation while stronger models handle reasoning. **Secrets are read server-
 
 Every provider receives the *same* `AIRequest` and must return output satisfying the *same* schema,
 so switching models cannot change the safety envelope — only the prose quality.
+
+### Degradation, and what it never becomes
+
+`resolveProvider()` resolves a hosted provider to the heuristic one **when no API key is
+configured**, so an unconfigured deployment still works. `runPrompt()` additionally catches any
+provider failure — including `AI_OUTPUT_INVALID` — and falls back to the deterministic provider with
+`degraded: true`.
+
+This is the rule the whole module exists to protect: **the product degrades, it never fabricates.** A
+caller can therefore always distinguish a model-written narrative from a restatement of recorded
+facts, and the UI can say so. A provider returning invalid output is retried nowhere and coerced
+into nothing — it is discarded.
+
+### The heuristic provider is not a stub
+
+It computes a real, schema-valid, evidence-grounded result from the same inputs a hosted model would
+receive, and it is **deterministic** — identical inputs produce a byte-identical result, which is what
+makes twin `context_hash` values and assessment reproducibility meaningful. Nothing in it reads the
+clock or any random source.
+
+What it cannot do is reason, so it does not pretend to: it emits no score, never claims `HIGH`
+confidence, proposes nothing when extracting documents, and says "not enough evidence" when there is
+none. Understating is recoverable; overstating is not.
 
 ---
 
@@ -70,6 +96,22 @@ The **grounding check** is the safety core:
 Untrusted input (uploaded CV text, project descriptions) is delimited and allow-listed. Model
 output is never trusted: it must pass schema validation and grounding before it reaches the
 database.
+
+**Implemented** as `groundClaims()` in `src/server/modules/ai/grounding.ts` — pure, synchronous, and
+tested adversarially (the model in those tests is assumed to be lying). Two rules go beyond the
+brief:
+
+- **Labels come from our data, not the response.** A reference may resolve while the model has
+  renamed it, so the surviving citation takes its `label` from the allowed record. The UI can never
+  display a title the model invented for a real reference.
+- **Confidence is capped by verification level.** A claim resting entirely on self-reported material
+  cannot be `HIGH` confidence, because a confidence figure that ignores the difference between "this
+  person says" and "this was checked" would blur the platform's central distinction back into one
+  number.
+
+The `groundedClaimSchema` also refuses a `score` that names no `dimension`. A bare number with no axis
+attached reads as a verdict on the person rather than a measurement on a named dimension, and there is
+deliberately no `overall_potential` dimension for it to attach to.
 
 ---
 

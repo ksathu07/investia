@@ -23,12 +23,13 @@ repository — nothing is claimed that is not built and tested.
 | 2 | Authentication, sessions, RBAC | **Done** |
 | 3 | Profile, projects, skills, milestones | **Done** — 19 live endpoints |
 | 4 | Evidence + verification trust layer | **Done** - append-only ledger, revocation |
+| 5 | AI layer foundations | **In progress** - provider contract, heuristic provider, prompts, grounding |
 | 5 | AI Twin | Not started (schema exists) |
 | 6 | Human Potential Engine | Not started (schema exists) |
 | 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 243 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 269 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 

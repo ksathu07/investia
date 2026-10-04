@@ -710,14 +710,40 @@ A schema change accompanied the fix: `verification_records` now carries `subject
 and a **nullable** `evidence_id`. This is a better model - a ledger entry survives deletion of the
 artefact it referenced, and the ledger can be queried by claim without a join.
 
-### 17.5 Not yet built
+### 17.5 Phase 5 (in progress) - AI layer foundations
 
-Phases 5-14. The **schema** for AI twin, potential assessments, mentorship, opportunities, support,
-notifications, messaging, documents, admin and ops exists and is migrated - but the **services,
-routes and UI do not**. Nothing is stubbed or faked; those routes are absent.
+| Item | State |
+| --- | --- |
+| `AIProvider` contract | **Delivered.** `complete(request, schema)` takes the output schema as an argument, so no provider can return something the caller must then trust |
+| `HeuristicProvider` | **Delivered.** Deterministic, offline, no API key. Computes real schema-valid output from the same inputs a hosted model receives |
+| Degradation | **Delivered.** An unconfigured or failing provider falls back to the deterministic one with `degraded: true` — the product degrades, it never fabricates |
+| Prompt registry | **Delivered.** Append-only `promptKey` + `promptVersion`; unknown versions throw rather than serving different text, because silently different text would make stored insights unexplainable while appearing reproducible |
+| Grounding check | **Delivered.** Resolve → strip → downgrade → reject, with the audit recorded. Pure and exhaustively tested against a model that fabricates |
+| Hosted providers | **Not implemented.** `deepseek`/`nemotron`/`openai` throw a typed internal error. Registered, loudly absent |
+| Twin context builder | **Not implemented** |
+| Human Potential Engine maths | **Not implemented** (Phase 6) |
+| Tests | **269 passing** (+26: 12 grounding, 14 provider/prompt) |
 
-### 17.6 Next action - Phase 5
+Three decisions worth recording:
 
-AI Twin and the AI layer: the `AIProvider` abstraction, the deterministic `heuristic` provider, the
-prompt registry with versions, the twin context builder, and the grounding check that strips
-unresolved evidence references and rejects ungrounded claims.
+- **`score` requires a named `dimension`.** The schema refuses a score with no axis, because a bare
+  number reads as a verdict rather than a measurement. There is deliberately no
+  `overall_potential` dimension for one to attach to.
+- **Confidence is capped by verification level.** A claim resting only on self-reported evidence
+  cannot be `HIGH`, since a confidence figure that ignores the difference between "this person says"
+  and "this was checked" collapses the product's central distinction into one number.
+- **Evidence labels come from our data.** A reference may resolve while the model renamed it, so the
+  surviving citation takes its label from the allowed record. The UI can never show an invented title
+  for a real reference.
+
+### 17.6 Not yet built
+
+Phases 6-14. The **schema** for AI twins, potential assessments, mentorship, opportunities, support,
+notifications, messaging, documents, admin and ops exists and is migrated - but the **services, routes
+and UI do not**. Nothing is stubbed or faked; those routes are absent.
+
+### 17.7 Next action - Phase 5 continued
+
+The twin context builder (redacted, allow-listed, `context_hash`-stable) and the twin generation
+service that runs a prompt, grounds the result and persists an immutable `ai_twins` version. This is
+the first consumer of the layer built above.

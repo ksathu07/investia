@@ -26,11 +26,11 @@ repository — nothing is claimed that is not built and tested.
 | 5 | AI Twin + AI layer | **Done** — deterministic offline provider, prompt registry, grounding, versioned twin |
 | 6 | Human Potential Engine | **Done** — 13 inspectable dimensions, multi-label patterns, no composite score |
 | 7 | Mentorship | **Done** — explained matching, consent-first requests, feedback as evidence |
-| 8 | Opportunities + support | Not started (schema exists) |
+| 8 | Opportunities + support | **Done** — explained matching, release only against verified work |
 | 9–14 | Dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 428 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 522 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -49,10 +49,12 @@ called done. **Currently: 428 tests passing, 0 lint errors, 0 type errors, build
 | Evidence | `GET\|POST /api/verification/evidence`, `GET\|POST /api/projects/:id/evidence` |
 | Verification | `GET\|POST /api/verification/submissions`, `GET\|POST /api/verification/submissions/:id`, `POST /api/verification/records/:recordId/revoke` |
 | Potential | `GET /api/potential`, `POST /api/potential/recompute` |
+| Opportunities | `GET\|POST /api/opportunities`, `GET\|PATCH /api/opportunities/:id` |
+| Support | `GET\|POST /api/support/campaigns`, `GET /api/support/campaigns/:id`, `POST …/contribute`, `POST …/milestones`, `POST /api/support/milestones/:id/{start,complete,verify,release}` |
 | Mentorship | `GET\|PUT /api/mentors`, `GET /api/mentors/suggestions?skills=…`, `GET\|POST\|PATCH\|DELETE /api/mentors/requests` |
 | AI Twin | `GET /api/ai-twin`, `POST /api/ai-twin/regenerate`, `GET /api/ai-twin/versions` |
 
-Nine properties hold across all of it:
+Ten properties hold across all of it:
 
 1. **Derived values cannot be forged.** `profileCompletion`, `milestoneProgressPercent` and
    `healthScore` are computed from real rows by `computeProjectHealth` / `computeProfileCompletion`
@@ -69,18 +71,23 @@ Nine properties hold across all of it:
    because reporting "4 verified documents" when one was examined is the exact lie this product
    exists not to tell. Equally, a reviewer may only attest with a method their role entitles
    them to: a mentor cannot verify on an organization's behalf.
-7. **There is no composite potential score.** The engine reports 13 named dimensions, each with the
+7. **Support is never an investment.** Money is recorded as *received support* against a
+   milestone of work, and is released only when that work has been **verified** by somebody
+   other than the person who asked for the money. Campaign copy promising a return is
+   rejected, a release ladder totalling over 100% is refused, and monetary support is
+   impossible without a connected payment provider.
+8. **There is no composite potential score.** The engine reports 13 named dimensions, each with the
    full formula behind it and its own limitations, plus multi-label patterns that always state what
    argues against them. A dimension with nothing measurable scores `null`, never `0` — "never
    assessed" is not "assessed as nothing". Grades enter as one capped, saturating input and cannot
    out-weigh demonstrated work.
-8. **The AI layer degrades, it never fabricates.** There is a deterministic offline provider, so the
+9. **The AI layer degrades, it never fabricates.** There is a deterministic offline provider, so the
    product works with no API key; when a model is unavailable its output is replaced by a computed
    one and the result is flagged `degraded`. Every model claim is grounded: a citation that does not
    resolve to real evidence is stripped, and a claim left with nothing is rejected rather than
    published. The twin is a versioned snapshot keyed by a content hash, so regenerating an unchanged
    profile writes nothing.
-9. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
+10. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
    handler cannot opt out of.
 
 ---

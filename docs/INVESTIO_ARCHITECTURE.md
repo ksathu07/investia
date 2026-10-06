@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–7 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–8 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -9,7 +9,8 @@
 > - Phase 4 (evidence + verification trust layer) → §17.4
 > - Phase 5 (AI Twin + AI layer) → §17.5
 > - Phase 6 (Human Potential Engine) → §17.9
-> - Phase 7 (mentorship) → §17.10
+> - Phase 7 (mentorship) → §17.10a
+> - Phase 8 (opportunities + support) → §17.10b
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -827,7 +828,7 @@ storable protected-class attribute. The blanking matters: the forbidden names ap
 the documentation that explains the rule, so scanning raw source would fail on the prose while
 missing a real column added later.
 
-### 17.10 Phase 7 - Mentorship
+### 17.10a Phase 7 - Mentorship
 
 | Item | State |
 | --- | --- |
@@ -863,8 +864,52 @@ Three decisions worth recording:
   the mentees who need to ask for help. One route cannot serve two roles correctly; the
   weaker of two gates ends up governing both.
 
-### 17.11 Next action - Phase 8
+### 17.10b Phase 8 - Opportunities and support
 
-Opportunities and the compliance-first support system. The rule from §8 carries forward: money
-is recorded as *received support*, never as an investment with an expected return, and
-`FINANCIAL_INVESTMENT_DISABLED` stays in force until a licensed provider and legal review exist.
+| Item | State |
+| --- | --- |
+| Support state machine | **Delivered.** Pure; every live state has an exit, disputes reachable from anywhere, terminal states cannot be resurrected |
+| `financialPromiseGuard` | **Delivered.** Refuses copy describing support as an investment; tuned so honest fundraising copy still passes |
+| Release rules | **Delivered.** Release requires `VERIFIED`, never self-declared `COMPLETE`; linked project milestones and evidence must themselves be verified |
+| Money guards | **Delivered.** Monetary support and release require a connected payment provider; raised totals recomputed, never incremented |
+| Idempotence | **Delivered.** `idempotencyKey` on contributions; a supporter pressing "contribute" twice becomes one contribution |
+| Risk disclosure | **Delivered.** A campaign missing it never appears on a public surface |
+| Opportunity matching | **Delivered.** Pure, decomposed into named reasons, never predictive; missing skills reported |
+| HTTP surface | **Delivered.** 9 support routes, 3 opportunity routes |
+| Tests | **522 passing** (+79 this phase: 33 support unit, 18 support integration, 17 opportunity unit, 15 opportunity integration, 11 opportunity API) |
+
+Five decisions worth recording:
+
+- **`COMPLETE` and `VERIFIED` are different actions.** The owner declares the work done; a
+  reviewer verifies it; only verification releases money. If they were one action, the
+  person asking for money would approve their own release. Adding the owner check to
+  `verifyMilestone`/`releaseMilestone` broke four of my own tests that had been releasing
+  the campaign owner's own campaign — the exact circular approval the split exists to
+  prevent.
+
+- **The owner check lives in the service, not the route.** A capability says "you may
+  review"; ownership says "not your own case". Only the second is resource-specific, and a
+  route-level check can be skipped by any non-HTTP caller.
+
+- **Matches are recomputed from current claims, never served from the cache.** A stale
+  recommendation would tell somebody they are a strong match on the strength of a skill
+  they have since deleted. The cache still exists and the read path ignores it; a test
+  poisons a cached row to 100 and asserts it cannot leak into a read.
+
+- **`minVerificationLevel` is reported, never scored, and defaults to `UNVERIFIED`.** A
+  posting that silently demanded mentor verification would quietly exclude exactly the
+  early-career people this platform exists for.
+
+- **Ranks are private to their subject.** `?matches=true` returns the caller's own rank and
+  there is no parameter for another person. A rank says something about a candidate, and
+  opinions about people do not belong in a shared endpoint.
+
+One schema note carried forward: campaigns and contributions share `supportStateEnum`, so
+"accepting support" is expressed as `APPROVED`. If those lifecycles diverge further the
+enums should split.
+
+### 17.11 Next action - Phase 9
+
+Dashboards, notifications, messaging, documents and admin surfaces. Two things carry forward
+into the admin surface specifically: campaign publication and support release both need a
+reviewer, and `financialPromiseGuard` is explicitly a first line rather than a legal review.

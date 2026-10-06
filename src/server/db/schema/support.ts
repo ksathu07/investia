@@ -46,8 +46,10 @@ const timestamps = {
  * enabling a regulated model later is an explicit, reviewed change (new enum
  * value + legal sign-off + provider integration), never an accidental drift.
  *
- * A schema test (`tests/unit/compliance/schema.test.ts`) asserts the forbidden
- * column names never reappear.
+ * A schema test (`tests/unit/schema-guardrails.test.ts`) asserts the forbidden column
+ * names never reappear. It reads the Drizzle sources with comments and string literals
+ * blanked, so the prose above documenting the omissions is not mistaken for a violation
+ * while a real column added later would be caught.
  */
 export const supportCampaigns = pgTable(
   'support_campaigns',

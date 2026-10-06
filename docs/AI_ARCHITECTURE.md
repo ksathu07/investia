@@ -3,12 +3,13 @@
 The AI layer reduces uncertainty using evidence. It does **not** predict futures, and the
 difference is enforced in code, not just documented.
 
-> **Implementation status (Phase 5, partial):** the `AIProvider` contract, the prompt registry with
-> version pinning, the deterministic `HeuristicProvider`, provider selection with degradation, and the
-> grounding check are **implemented and tested** (26 tests). The Human Potential Engine maths, the twin
-> context builder, document extraction and the hosted providers are **not implemented** — a hosted
-> provider raises a typed internal error rather than pretending to work. Nothing unimplemented is
-> claimed as working below.
+> **Implementation status (Phases 5 and 6, complete):** the `AIProvider` contract, the prompt
+> registry with version pinning, the deterministic `HeuristicProvider`, provider selection with
+> degradation, the grounding check, the twin context builder, immutable twin generation with
+> content-hash versioning, the AI Twin HTTP routes, and the 13 Human Potential dimensions with
+> multi-label pattern recognition are **implemented and tested**. Document extraction and the hosted
+> providers remain **unimplemented** — a hosted provider raises a typed internal error rather than
+> pretending to work. Nothing unimplemented is claimed as working below.
 
 ---
 

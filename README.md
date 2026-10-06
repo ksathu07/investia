@@ -13,13 +13,13 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–3 are complete, verified and committed. The table below is the honest state of the
+Phases 0–9 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 0 | Repository audit + architecture | **Done** — [docs/INVESTIO_ARCHITECTURE.md](docs/INVESTIO_ARCHITECTURE.md) |
-| 1 | Scaffold, schema, migrations, logging, health | **Done** — 58 tables, verified |
+| 1 | Scaffold, schema, migrations, logging, health | **Done** — 59 tables, verified |
 | 2 | Authentication, sessions, RBAC | **Done** |
 | 3 | Profile, projects, skills, milestones | **Done** — 19 live endpoints |
 | 4 | Evidence + verification trust layer | **Done** - append-only ledger, revocation |
@@ -27,10 +27,11 @@ repository — nothing is claimed that is not built and tested.
 | 6 | Human Potential Engine | **Done** — 13 inspectable dimensions, multi-label patterns, no composite score |
 | 7 | Mentorship | **Done** — explained matching, consent-first requests, feedback as evidence |
 | 8 | Opportunities + support | **Done** — explained matching, release only against verified work |
-| 9–14 | Dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
+| 9 | Notifications, messaging, admin review | **Done** — 18-key registry, closed-circle threads, campaign review gate |
+| 10–14 | Documents, dashboards, remaining surfaces, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 522 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 587 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -53,6 +54,9 @@ called done. **Currently: 522 tests passing, 0 lint errors, 0 type errors, build
 | Support | `GET\|POST /api/support/campaigns`, `GET /api/support/campaigns/:id`, `POST …/contribute`, `POST …/milestones`, `POST /api/support/milestones/:id/{start,complete,verify,release}` |
 | Mentorship | `GET\|PUT /api/mentors`, `GET /api/mentors/suggestions?skills=…`, `GET\|POST\|PATCH\|DELETE /api/mentors/requests` |
 | AI Twin | `GET /api/ai-twin`, `POST /api/ai-twin/regenerate`, `GET /api/ai-twin/versions` |
+| Messaging | `GET\|POST /api/messages`, `GET\|POST\|PATCH\|DELETE /api/messages/:id` |
+| Notifications | `GET\|PATCH /api/notifications`, `GET\|PUT /api/notifications/preferences` |
+| Admin review | `GET /api/admin/support/campaigns`, `POST /api/admin/support/campaigns/:id/review`, `POST /api/admin/messages/:id/remove` |
 
 Ten properties hold across all of it:
 
@@ -88,7 +92,16 @@ Ten properties hold across all of it:
    published. The twin is a versioned snapshot keyed by a content hash, so regenerating an unchanged
    profile writes nothing.
 10. **Every mutation is validated, authorized, rate-limited and audited** by one pipeline that a
-   handler cannot opt out of.
+    handler cannot opt out of.
+11. **A thread is a closed circle.** Reading, posting and archiving require participation, checked
+    inside the query. A non-participant gets `404`, not `403` — a `403` would confirm the
+    conversation exists. Moderators are the deliberate exception: they need
+    `moderation:manage`, not participation, and gain no read access to threads they are not in.
+12. **Authority is checked in the service, not only on the route.** Where a permission comes from a
+    role rather than from the resource being acted on — reviewing a campaign, removing a message —
+    the check lives in the service. A campaign owner holding `support:review` cannot approve their
+    own campaign, and `riskDisclosureVersion` is a database constraint rather than something a UI
+    component remembers to render. Both were real holes; both are why.
 
 ---
 

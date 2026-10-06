@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–8 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–9 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -11,8 +11,10 @@
 > - Phase 6 (Human Potential Engine) → §17.9
 > - Phase 7 (mentorship) → §17.10a
 > - Phase 8 (opportunities + support) → §17.10b
+> - Phase 9 (notifications, messaging, admin review) → §17.11
 >
-> Later phases are specified but **not implemented**. §17 records the verified current state.
+> Phase 10 (documents, dashboards, remaining notifications) is specified but **not
+> implemented**. §17 records the verified current state.
 
 ---
 
@@ -908,8 +910,52 @@ One schema note carried forward: campaigns and contributions share `supportState
 "accepting support" is expressed as `APPROVED`. If those lifecycles diverge further the
 enums should split.
 
-### 17.11 Next action - Phase 9
+### 17.11 Phase 9 - Notifications, messaging, admin surfaces
 
-Dashboards, notifications, messaging, documents and admin surfaces. Two things carry forward
-into the admin surface specifically: campaign publication and support release both need a
-reviewer, and `financialPromiseGuard` is explicitly a first line rather than a legal review.
+Delivered in four commits (`e6f3296`, `f51b4ea`, `1e41fb6`, `aab80ee`, `541fd2c`).
+
+**Notifications.** An 18-key typed registry (`src/server/modules/notifications/keys.ts`)
+rather than string literals at call sites, so a key that does not exist is a type error and a
+missing preference has one obvious default instead of being decided per feature. Dedupe is
+per `(userId, dedupeKey)`, and `notifyQuietly()` swallows and logs failures so a notification
+problem never rolls back the action that triggered it. Wired into verification decisions and
+mentorship requests/responses.
+
+**Messaging.** A thread is a closed circle. Read, post, close and archive all filter through
+`message_thread_participants` inside the query, and a non-participant receives `404` rather
+than `403` - a `403` would confirm the conversation exists, which is the one thing a closed
+circle is supposed to prevent. Reading marks the thread read, so "unread" tracks engagement
+instead of requiring a separate click. Archiving is per participant. Removed messages keep
+their row with `isRemoved`, so the thread reads as "removed by a moderator" rather than
+silently losing content.
+
+**Admin review.** `reviewCampaign()` and the moderation path in `removeMessage()` both check
+their capability inside the service rather than only on the route, because in both cases the
+authority is *not* derived from the resource being acted on - so both are the places a new
+caller could plausibly wire up wrongly. `support:review` is granted to **no default role**:
+capabilities attach to roles, not people, so "let this one user review campaigns" is not
+expressible, and adding it to TALENT would hand review authority to every user on the
+platform.
+
+**Three findings worth recording.** Closing the review surface turned up more than the routes:
+
+1. **A campaign owner with `support:review` could approve their own campaign.** Verification
+   already refuses self-review; the support gate had quietly not. Now refused in the service.
+2. **`riskDisclosureVersion` was annotated "enforced by the UI component".** It was not
+   enforced by the UI, and the database accepted a public campaign with no disclosure attached.
+   The query filter caught it, so the test passed and the hole was real. Now
+   `support_campaigns_public_requires_disclosure` and `support_campaigns_approved_is_public`.
+3. **`removeMessage()` trusted its `moderatorId` argument.** Any authenticated user could
+   redact any message on the platform.
+
+(1) and (3) are the argument for checking authority in the service. A route guard is one
+import away from being bypassed, and both bugs were reachable through code that *looked*
+guarded.
+
+### 17.12 Next action - Phase 10
+
+Documents, dashboards, notifications for the remaining events (support, opportunities, search),
+and the `reports` surface that moderation presupposes. Migration `0006_admin_review_invariants`
+adds `reviewed_by`, `reviewed_at` and the two campaign constraints. Verified state after Phase
+9: 587 tests passing, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check
+constraints, 208 indexes, 771 columns.

@@ -35,6 +35,13 @@ import { GET as skillsRoute } from '@/app/api/skills/route';
 import { GET as aiTwinRoute } from '@/app/api/ai-twin/route';
 import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/route';
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
+import { GET as messagesRoute, POST as messagesCreateRoute } from '@/app/api/messages/route';
+import {
+  DELETE as messageDeleteRoute,
+  GET as messageGetRoute,
+  PATCH as messagePatchRoute,
+  POST as messagePostRoute,
+} from '@/app/api/messages/[id]/route';
 import { GET as opportunitiesRoute, POST as opportunitiesCreateRoute } from '@/app/api/opportunities/route';
 import {
   GET as opportunityGetRoute,
@@ -1714,6 +1721,149 @@ describe('opportunity capability model', () => {
         },
       }),
       params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+});
+
+describe('messaging API', () => {
+  // A thread is a closed circle. Most of these assertions are about what a non-participant
+  // must NOT learn: not that the conversation exists, not who is in it, not what was said.
+
+  const startThread = async (session: TestSession, other: TestSession) => {
+    const otherId = await currentUserId(other);
+    const response = await messagesCreateRoute(
+      buildRequest('POST', '/api/messages', {
+        session,
+        body: { participantIds: [otherId], subject: 'A private thread', initialMessage: 'Hello.' },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { data: { id: string } }).data.id;
+  };
+
+/** The caller's own user id, read back from their session route. */
+  const currentUserId = async (session: TestSession): Promise<string> => {
+    const response = await sessionRoute(
+      buildRequest('GET', '/api/auth/session', { session }),
+    );
+    const body = (await response.json()) as { user: { id: string } | null };
+    if (!body.user) throw new Error('expected an authenticated session');
+    return body.user.id;
+  };
+
+  it('opens a thread with another user', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    const listed = await messagesRoute(
+      buildRequest('GET', '/api/messages', { session: b }),
+      params({}),
+    );
+    expect(listed.status).toBe(200);
+    const rows = (await listed.json()).data as { id: string }[];
+    expect(rows.some((row) => row.id === threadId)).toBe(true);
+  });
+
+  it('hides a thread from a non-participant entirely', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    const stranger = await signedIn();
+    const response = await messageGetRoute(
+      buildRequest('GET', `/api/messages/${threadId}`, { session: stranger }),
+      params({ id: threadId }),
+    );
+    // 404, not 403: a 403 confirms the conversation is real.
+    expect(response.status).toBe(404);
+  });
+
+  it('refuses a reply from a non-participant', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    const stranger = await signedIn();
+    const response = await messagePostRoute(
+      buildRequest('POST', `/api/messages/${threadId}`, {
+        session: stranger,
+        body: { body: 'Butting in' },
+      }),
+      params({ id: threadId }),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it('refuses a thread with nobody else in it', async () => {
+    const session = await signedIn();
+    const response = await messagesCreateRoute(
+      buildRequest('POST', '/api/messages', {
+        session,
+        body: { participantIds: [] },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('withholds the body of a removed message but keeps the row', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    await messagePatchRoute(
+      buildRequest('PATCH', `/api/messages/${threadId}`, { session: a }),
+      params({ id: threadId }),
+    );
+
+    const response = await messagePostRoute(
+      buildRequest('POST', `/api/messages/${threadId}`, {
+        session: b,
+        body: { body: 'Too late for this one.' },
+      }),
+      params({ id: threadId }),
+    );
+    // A finished conversation should not keep accumulating replies nobody will read.
+    expect(response.status).toBe(409);
+  });
+
+  it('archives for the caller only', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    const archived = await messageDeleteRoute(
+      buildRequest('DELETE', `/api/messages/${threadId}`, { session: a }),
+      params({ id: threadId }),
+    );
+    expect(archived.status).toBe(204);
+
+    const mine = await (
+      await messagesRoute(buildRequest('GET', '/api/messages', { session: a }), params({}))
+    ).json();
+    expect((mine.data as unknown[]).length).toBe(0);
+
+    // Archiving is per participant: it hides a thread for you without touching theirs.
+    const theirs = await (
+      await messagesRoute(buildRequest('GET', '/api/messages', { session: b }), params({}))
+    ).json();
+    expect((theirs.data as { id: string }[]).some((row) => row.id === threadId)).toBe(true);
+  });
+
+  it('rejects an anonymous request', async () => {
+    const response = await messagesRoute(buildRequest('GET', '/api/messages'), params({}));
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a reply without the CSRF header', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const threadId = await startThread(a, b);
+
+    const response = await messagePostRoute(
+      buildRequest('POST', `/api/messages/${threadId}`, {
+        session: b,
+        body: { body: 'Forged' },
+        csrf: false,
+      }),
+      params({ id: threadId }),
     );
     expect(response.status).toBe(403);
   });

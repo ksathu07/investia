@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { Db } from '@/server/db/client';
+import { roleCapabilities, roles, userRoles } from '@/server/db/schema/identity';
 import { supportCampaigns, supportContributions } from '@/server/db/schema/support';
 import { register } from '@/server/modules/auth/service';
 import { registerSchema } from '@/server/modules/auth/schemas';
@@ -12,10 +13,12 @@ import {
   createCampaign,
   createContribution,
   getCampaign,
+  listPendingCampaigns,
   listPublicCampaigns,
   raiseDispute,
   releaseMilestone,
   recomputeRaisedTotal,
+  reviewCampaign,
   transitionContribution,
   verifyMilestone,
 } from '@/server/modules/support/service';
@@ -47,6 +50,48 @@ async function makeUser(): Promise<string> {
   return result.userId;
 }
 
+/**
+ * A dedicated `REVIEWER` role, created the way a deployment would create it.
+ *
+ * Capabilities attach to *roles*, not to people, so "let this one user review campaigns"
+ * is not expressible — the closest honest thing is a role that holds the capability. This
+ * is also why `support:review` is on no default role: adding it to TALENT would hand review
+ * authority to every user on the platform, which is the opposite of a gate.
+ */
+async function ensureReviewerRole(): Promise<string> {
+  const existing = await db.select({ id: roles.id }).from(roles).where(eq(roles.code, 'REVIEWER')).limit(1);
+  if (existing[0]) return existing[0].id;
+
+  const [role] = await db
+    .insert(roles)
+    .values({ code: 'REVIEWER', label: 'Campaign Reviewer', description: 'May approve or reject support campaigns.' })
+    .returning();
+  if (!role) throw new Error('failed to create the reviewer role');
+
+  await db.insert(roleCapabilities).values({ roleId: role.id, capability: 'support:review' });
+  return role.id;
+}
+
+async function makeReviewer(): Promise<string> {
+  const result = await register(
+    db,
+    registerSchema.parse({
+      email: `rev-${randomUUID().slice(0, 8)}@example.com`,
+      password: PASSWORD,
+      displayName: `Reviewer ${randomUUID().slice(0, 4)}`,
+      handle: `v${randomUUID().slice(0, 8)}`,
+      roles: ['TALENT'],
+      acceptTerms: true,
+    }),
+  );
+  const roleId = await ensureReviewerRole();
+  await db
+    .insert(userRoles)
+    .values({ userId: result.userId, roleId })
+    .onConflictDoNothing();
+  return result.userId;
+}
+
 async function makeCampaign(overrides: Record<string, unknown> = {}) {
   const ownerId = await makeUser();
   const campaign = await createCampaign(db, ownerId, {
@@ -56,11 +101,10 @@ async function makeCampaign(overrides: Record<string, unknown> = {}) {
     targetAmount: 40_000,
     ...overrides,
   });
-  // Approve it so it accepts support. Campaigns share the contribution state enum.
-  await db
-    .update(supportCampaigns)
-    .set({ state: 'APPROVED' })
-    .where(eq(supportCampaigns.id, campaign.id));
+  // Approve it so it accepts support. Campaigns share the contribution state enum, and the
+  // schema now refuses APPROVED without `isPublic` — so this goes through the real review
+  // path rather than poking the row, which is what the schema constraint is there to prevent.
+  await reviewCampaign(db, await makeReviewer(), campaign.id, { decision: 'APPROVE' });
   return { ownerId, campaignId: campaign.id };
 }
 
@@ -370,22 +414,194 @@ describe('disputes stop the money', () => {
 });
 
 describe('risk disclosure gates visibility', () => {
-  it('never lists a campaign without the required disclosure', async () => {
+  it('cannot represent a public campaign without the disclosure at all', async () => {
     const { campaignId } = await makeCampaign();
-    await db
-      .update(supportCampaigns)
-      .set({ isPublic: true })
-      .where(eq(supportCampaigns.id, campaignId));
 
-    // Public, approved, but still not disclosed. It must not appear.
-    expect(await listPublicCampaigns(db)).toHaveLength(0);
+    // This used to be expressible: the query filtered on the disclosure, and a row could be
+    // written that the filter then had to catch. Now the schema rejects the state outright.
+    // A filter that can never see its input is dead code, so the invariant moved down.
+    await expect(
+      db
+        .update(supportCampaigns)
+        .set({ riskDisclosureVersion: null })
+        .where(eq(supportCampaigns.id, campaignId)),
+    ).rejects.toThrow();
 
-    await db
-      .update(supportCampaigns)
-      .set({ riskDisclosureVersion: REQUIRED_RISK_DISCLOSURE_VERSION })
-      .where(eq(supportCampaigns.id, campaignId));
+    await expect(
+      db
+        .update(supportCampaigns)
+        .set({ state: 'APPROVED', isPublic: true })
+        .where(eq(supportCampaigns.id, campaignId)),
+    ).resolves.toBeDefined();
+  });
+
+  it('shows an approved, disclosed campaign and hides everything else', async () => {
+    const { campaignId } = await makeCampaign();
 
     const rows = await listPublicCampaigns(db);
     expect(rows.some((row) => row.id === campaignId)).toBe(true);
+
+    // A pending campaign with a disclosure attached still does not appear: the disclosure
+    // is necessary, not sufficient.
+    const pending = await createCampaign(db, await makeUser(), {
+      title: 'Draft with disclosure',
+      description: 'Not reviewed yet.',
+      supportKind: 'GRANT',
+    });
+    await db
+      .update(supportCampaigns)
+      .set({ riskDisclosureVersion: REQUIRED_RISK_DISCLOSURE_VERSION })
+      .where(eq(supportCampaigns.id, pending.id));
+
+    const after = await listPublicCampaigns(db);
+    expect(after.some((row) => row.id === pending.id)).toBe(false);
+  });
+});
+describe('INV-9: review is a gate, not a formality', () => {
+  // Every assertion here is about who is allowed to make money visible. A campaign is a
+  // request for funds described in copy somebody wrote; the review queue is the only thing
+  // standing between that copy and supporters.
+
+  it('refuses a reviewer who has not been granted support:review', async () => {
+    const ownerId = await makeUser();
+    const campaign = await createCampaign(db, ownerId, {
+      title: 'Buy me a fast boat',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+    // A plain user, and the campaign's own creator, are both refused. Otherwise "review"
+    // would mean "publish", and the gate would be a form field.
+    await expect(reviewCampaign(db, ownerId, campaign.id, { decision: 'APPROVE' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(
+      reviewCampaign(db, await makeUser(), campaign.id, { decision: 'APPROVE' }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+    expect((await getCampaign(db, campaign.id)).state).toBe('PENDING');
+  });
+
+  it('refuses the campaign owner even when they hold support:review', async () => {
+    const ownerId = await makeUser();
+    const reviewerRoleId = await ensureReviewerRole();
+    await db.insert(userRoles).values({ userId: ownerId, roleId: reviewerRoleId }).onConflictDoNothing();
+
+    const campaign = await createCampaign(db, ownerId, {
+      title: 'Accessible ledger',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+    // Someone who raised the campaign has nothing to review: they wrote both sides of the
+    // comparison. This was a real hole — the route guard passed and the service approved it.
+    await expect(
+      reviewCampaign(db, ownerId, campaign.id, { decision: 'APPROVE' }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect((await getCampaign(db, campaign.id)).state).toBe('PENDING');
+  });
+
+  it('approves with the disclosure attached in the same statement', async () => {
+    const campaign = await createCampaign(db, await makeUser(), {
+      title: 'Accessible ledger',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+    const reviewerId = await makeReviewer();
+    const approved = await reviewCampaign(db, reviewerId, campaign.id, {
+      decision: 'APPROVE',
+      note: 'Scope and budget read clearly.',
+    });
+
+    // The pairing is the whole point. Setting the flag now and disclosing later would leave a
+    // window in which a campaign collects money against terms nobody has seen.
+    expect(approved.state).toBe('APPROVED');
+    expect(approved.isPublic).toBe(true);
+    expect(approved.riskDisclosureVersion).toBe(REQUIRED_RISK_DISCLOSURE_VERSION);
+    expect(approved.reviewedBy).toBe(reviewerId);
+    expect(approved.reviewedAt).not.toBeNull();
+  });
+
+  it('re-checks the promise guard at review time, not only at creation', async () => {
+    const reviewerId = await makeReviewer();
+    const campaign = await createCampaign(db, await makeUser(), {
+      title: 'Accessible ledger',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+    // The copy is edited after it was screened. A reviewer reads what is in front of them,
+    // not what was there when the guard last ran, so the guard runs again.
+    await db
+      .update(supportCampaigns)
+      .set({ description: 'Guaranteed 20% monthly returns on your contribution, risk-free.' })
+      .where(eq(supportCampaigns.id, campaign.id));
+
+await expect(
+      reviewCampaign(db, reviewerId, campaign.id, { decision: 'APPROVE' }),
+    ).rejects.toMatchObject({ code: 'UNPROCESSABLE' });
+
+    expect((await getCampaign(db, campaign.id)).state).toBe('PENDING');
+  });
+
+  it('refuses to re-review an already approved campaign', async () => {
+    const reviewerId = await makeReviewer();
+    const campaign = await createCampaign(db, await makeUser(), {
+      title: 'Accessible ledger',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+    await reviewCampaign(db, reviewerId, campaign.id, { decision: 'APPROVE' });
+
+    // Un-approving a campaign that may already have raised money is a refund decision, not
+    // a review decision, and it does not belong on this endpoint.
+    await expect(
+      reviewCampaign(db, reviewerId, campaign.id, { decision: 'REJECT', note: 'Changed my mind.' }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+
+  it('requires a note the creator can act on when rejecting', async () => {
+    const reviewerId = await makeReviewer();
+    const campaign = await createCampaign(db, await makeUser(), {
+      title: 'Accessible ledger',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+await expect(
+      reviewCampaign(db, reviewerId, campaign.id, { decision: 'REJECT' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    await expect(
+      reviewCampaign(db, reviewerId, campaign.id, { decision: 'REJECT', note: '   ' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+
+    const rejected = await reviewCampaign(db, reviewerId, campaign.id, {
+      decision: 'REJECT',
+      note: 'Budget has no milestone breakdown.',
+    });
+    expect(rejected.state).toBe('CANCELLED');
+    expect(rejected.isPublic).toBe(false);
+    expect(rejected.statusMessage).toBe('Budget has no milestone breakdown.');
+  });
+
+  it('queues the oldest campaign first', async () => {
+    await makeReviewer();
+    const first = await createCampaign(db, await makeUser(), {
+      title: 'Older request',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+    const second = await createCampaign(db, await makeUser(), {
+      title: 'Newer request',
+      description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+      supportKind: 'GRANT',
+    });
+
+    const queue = await listPendingCampaigns(db, 100);
+    const ids = queue.map((row) => row.id);
+    expect(ids.indexOf(first.id)).toBeGreaterThanOrEqual(0);
+    // Newest-first would bury the request whose creator is longest waiting for an answer.
+    expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(second.id));
   });
 });

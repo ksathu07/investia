@@ -77,6 +77,17 @@ export const CAPABILITIES = [
   'support:contribute',
   'support:manage:own',
   'support:resolve',
+  /**
+   * Decides whether a campaign asking for money becomes visible.
+   *
+   * Deliberately granted to **no default role**, like `support:resolve`. Approving a
+   * campaign is authority over other people's money and over copy the platform then presents
+   * as its own compliance posture, so it belongs to whoever this deployment trusts with
+   * that — not to a role that exists for a different reason. Granting it is a deliberate
+   * act recorded in `role_capabilities`, not a default that can be widened later by
+   * accident.
+   */
+  'support:review',
 
   // communication
   'messages:use',

@@ -6,15 +6,21 @@ import {
   messages,
 } from '../../db/schema/comms';
 import { AppError } from '../../lib/errors';
+import { loadAuthorization } from '../../auth/policy';
+import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
 import { NOTIFICATION_KEYS } from '../notifications/keys';
 import { notifyQuietly } from '../notifications/service';
 
 /**
  * Messaging.
  *
- * The rule that shapes this module: **a thread is a closed circle.** Reading, posting and
- * moderating all require participation, and the check happens in the query rather than
- * after a fetch — so a non-participant cannot even confirm a thread exists.
+ * The rule that shapes this module: **a thread is a closed circle.** Reading and posting
+ * require participation, and the check happens in the query rather than after a fetch — so
+ * a non-participant cannot even confirm a thread exists.
+ *
+ * Moderation is the one exception, and it is scoped differently on purpose: a moderator
+ * needs `moderation:manage`, not participation, and deliberately does *not* gain read
+ * access to threads they are not in.
  *
  * That means every read filters on a join through `message_thread_participants`, and every
  * non-404 about a thread somebody is not in is a leak. A `403` here would confirm the
@@ -355,13 +361,30 @@ export async function listParticipants(db: Db, userId: string, threadId: string)
  * rather than silently losing a message. Silently dropping content makes every
  * participant wonder whether the system lost their message or somebody was hidden from
  * them, and both suspicions are corrosive.
+ *
+ * The capability check lives here rather than only on the route. Every other function in
+ * this module authorizes against *participation*, which the thread can answer, so a route
+ * guard would be redundant. This one authorizes against a privilege that has nothing to do
+ * with the thread, and a moderator who is not a participant must still be refused — so the
+ * check has to be here, where the next caller will find it. A route-only guard is one
+ * import away from being bypassed; this is not.
+ *
+ * Moderators are *not* participants, so a removed message is invisible to them in the
+ * normal thread view. That is deliberate: granting read access to every thread in the
+ * platform to the people who can delete from it would turn moderation into surveillance.
  */
 export async function removeMessage(
   db: Db,
   moderatorId: string,
   messageId: string,
   reason: string,
+  meta: { requestId?: string | undefined } = {},
 ) {
+  const { capabilities, superuser } = await loadAuthorization(db, moderatorId);
+  if (!superuser && !capabilities.has('moderation:manage')) {
+    throw AppError.forbidden('Moderation requires the moderation:manage capability');
+  }
+
   const [message] = await db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
   if (!message) throw AppError.notFound('Message');
   if (message.isRemoved) throw AppError.conflict('This message is already removed');
@@ -373,5 +396,17 @@ export async function removeMessage(
     .returning();
 
   if (!row) throw AppError.internal('Failed to remove message');
+
+  // Moderation is one of the few actions where the audit trail is the whole point: the
+  // content is gone and the only remaining evidence that it existed is this row.
+  await writeAuditLog(db, {
+    action: AUDIT_ACTIONS.MESSAGE_REMOVED,
+    actorId: moderatorId,
+    requestId: meta.requestId,
+    targetType: 'MESSAGE',
+    targetId: messageId,
+    metadata: { reason, threadId: row.threadId },
+  });
+
   return row;
 }

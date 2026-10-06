@@ -12,6 +12,7 @@ import {
 import { evidence } from '../../db/schema/trust';
 import { projectMilestones } from '../../db/schema/projects';
 import { AppError } from '../../lib/errors';
+import { loadAuthorization } from '../../auth/policy';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
 import {
   assertContributionTransition,
@@ -145,6 +146,150 @@ export async function listPublicCampaigns(db: Db) {
       ),
     )
     .orderBy(desc(supportCampaigns.createdAt));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Review                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A reviewer's decision on a pending campaign.
+ *
+ * `APPROVE` and `REJECT` are the only two. There is no "approve and publish later" — a
+ * campaign is either invisible to supporters or it has cleared review.
+ */
+export type CampaignDecision = 'APPROVE' | 'REJECT';
+
+export interface ReviewCampaignInput {
+  decision: CampaignDecision;
+  note?: string | null;
+  requestId?: string | undefined;
+}
+
+/**
+ * Record a reviewer's decision on a pending support campaign.
+ *
+ * Approving sets `riskDisclosureVersion` and `isPublic` **in the same statement**. The
+ * alternative — set the flag now, disclose later — leaves a window in which a campaign
+ * collects money against a disclosure that is not yet attached, and that window is the
+ * whole thing the requirement exists to prevent. The schema enforces the pairing too, so
+ * a future migration cannot quietly undo it.
+ *
+ * The re-check of `financialPromiseGuard` is deliberate. A campaign was already guarded at
+ * creation, but campaigns are editable, so the text in front of a reviewer is not
+ * necessarily the text that was screened. Review is the last gate before it is public, so
+ * the guard runs again here rather than trusting that it ran once.
+ *
+ * `PENDING` is the only reviewable state. A reviewer cannot re-review an approved campaign
+ * to un-approve it, because money may already have been raised against it — reversing that
+ * is a refund decision, not a review decision.
+ */
+export async function reviewCampaign(
+  db: Db,
+  reviewerId: string,
+  campaignId: string,
+  input: ReviewCampaignInput,
+): Promise<SupportCampaignRow> {
+  // Checked here as well as on the route, for the same reason messaging does it in the
+  // service: this function's authority is *not* derived from the campaign, so it is the one
+  // place a new caller could plausibly get wrong by assuming the route already covered it.
+  const { capabilities, superuser } = await loadAuthorization(db, reviewerId);
+  if (!superuser && !capabilities.has('support:review')) {
+    throw AppError.forbidden('Reviewing a campaign requires the support:review capability');
+  }
+
+  const campaign = await getCampaign(db, campaignId);
+
+  if (campaign.ownerId === reviewerId) {
+    // Separation of duties, and the reason this check is here rather than in the UI. A
+    // reviewer who raised the campaign has nothing to review: they wrote both sides of the
+    // comparison. Verification already refuses self-review for the same reason — a gate
+    // somebody can pass by standing on both sides of it is not a gate.
+    throw AppError.forbidden('A campaign cannot be reviewed by the person who raised it');
+  }
+
+  if (campaign.state !== 'PENDING') {
+    throw AppError.conflict(
+      `Only a pending campaign can be reviewed. This one is ${campaign.state}.`,
+    );
+  }
+
+  if (input.decision === 'REJECT') {
+    if (!input.note || input.note.trim().length === 0) {
+      // A rejection the creator cannot act on is not a decision, it is a shrug.
+      throw AppError.validation('A rejection needs a note the creator can act on');
+    }
+
+    const [rejected] = await db
+      .update(supportCampaigns)
+      .set({ state: 'CANCELLED', statusMessage: input.note.trim(), isPublic: false })
+      .where(and(eq(supportCampaigns.id, campaignId), eq(supportCampaigns.state, 'PENDING')))
+      .returning();
+
+    if (!rejected) throw AppError.conflict('Campaign was already reviewed');
+
+    await writeAuditLog(db, {
+      action: AUDIT_ACTIONS.SUPPORT_CAMPAIGN_REJECTED,
+      actorId: reviewerId,
+      requestId: input.requestId,
+      targetType: 'SUPPORT_CAMPAIGN',
+      targetId: campaignId,
+      metadata: { note: input.note.trim() },
+    });
+
+    return rejected;
+  }
+
+  const guard = financialPromiseGuard(
+    [campaign.title, campaign.description, campaign.narrative ?? ''].join('\n'),
+  );
+  if (!guard.allowed) {
+    throw AppError.unprocessable(
+      `This copy cannot be published as support: ${guard.reason as string}`,
+    );
+  }
+
+  const [approved] = await db
+    .update(supportCampaigns)
+    .set({
+      state: 'APPROVED',
+      isPublic: true,
+      riskDisclosureVersion: REQUIRED_RISK_DISCLOSURE_VERSION,
+      statusMessage: input.note?.trim() || null,
+      reviewedBy: reviewerId,
+      reviewedAt: new Date(),
+    })
+    .where(and(eq(supportCampaigns.id, campaignId), eq(supportCampaigns.state, 'PENDING')))
+    .returning();
+
+  if (!approved) throw AppError.conflict('Campaign was already reviewed');
+
+  await writeAuditLog(db, {
+    action: AUDIT_ACTIONS.SUPPORT_CAMPAIGN_APPROVED,
+    actorId: reviewerId,
+    requestId: input.requestId,
+    targetType: 'SUPPORT_CAMPAIGN',
+    targetId: campaignId,
+    diff: { state: { from: 'PENDING', to: 'APPROVED' } },
+  });
+
+  return approved;
+}
+
+/**
+ * Campaigns awaiting review.
+ *
+ * Admin-scoped: there is deliberately no equivalent public or owner-scoped query, because
+ * "which campaigns have I not been told about yet" is not a question any non-reviewer has
+ * standing to ask.
+ */
+export async function listPendingCampaigns(db: Db, limit = 50) {
+  return db
+    .select()
+    .from(supportCampaigns)
+    .where(eq(supportCampaigns.state, 'PENDING'))
+    .orderBy(asc(supportCampaigns.createdAt))
+    .limit(limit);
 }
 
 export async function listCampaignMilestones(db: Db, campaignId: string) {

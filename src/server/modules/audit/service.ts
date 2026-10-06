@@ -60,6 +60,8 @@ export const AUDIT_ACTIONS = {
   OPPORTUNITY_PUBLISHED: 'opportunity.published',
   // support
   SUPPORT_CAMPAIGN_CREATED: 'support.campaign.created',
+  SUPPORT_CAMPAIGN_APPROVED: 'support.campaign.approved',
+  SUPPORT_CAMPAIGN_REJECTED: 'support.campaign.rejected',
   SUPPORT_CONTRIBUTION_CREATED: 'support.contribution.created',
   SUPPORT_STATE_CHANGED: 'support.state_changed',
   SUPPORT_DISPUTE_RAISED: 'support.dispute.raised',
@@ -73,6 +75,7 @@ export const AUDIT_ACTIONS = {
   REPORT_RESOLVED: 'admin.report.resolved',
   // comms
   MESSAGE_SENT: 'message.sent',
+  MESSAGE_REMOVED: 'message.removed',
   NOTIFICATION_SENT: 'notification.sent',
 } as const;
 

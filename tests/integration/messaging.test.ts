@@ -1,6 +1,8 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import type { Db } from '@/server/db/client';
+import { roleCapabilities, roles, userRoles } from '@/server/db/schema/identity';
 import { register } from '@/server/modules/auth/service';
 import { registerSchema } from '@/server/modules/auth/schemas';
 import {
@@ -40,6 +42,38 @@ async function makeUser(): Promise<string> {
     }),
   );
   return result.userId;
+}
+
+/**
+ * A user holding `moderation:manage`, via a dedicated role.
+ *
+ * Capabilities attach to roles rather than to people, so there is no way to grant this to
+ * one user without granting it to every user who shares their role. A dedicated
+ * `MODERATOR` role is what a deployment would create, and it is also what keeps the refusal
+ * test below meaningful.
+ */
+async function makeModerator(): Promise<string> {
+  const userId = await makeUser();
+
+  const existing = await db
+    .select({ id: roles.id })
+    .from(roles)
+    .where(eq(roles.code, 'MODERATOR'))
+    .limit(1);
+  let roleId = existing[0]?.id;
+  if (!roleId) {
+    const [role] = await db
+      .insert(roles)
+      .values({ code: 'MODERATOR', label: 'Message Moderator' })
+      .returning();
+    roleId = role!.id;
+    await db
+      .insert(roleCapabilities)
+      .values({ roleId: role!.id, capability: 'moderation:manage' });
+  }
+
+  await db.insert(userRoles).values({ userId, roleId }).onConflictDoNothing();
+  return userId;
 }
 
 const listOpts = { limit: 50, offset: 0 };
@@ -185,12 +219,32 @@ describe('messages', () => {
 });
 
 describe('moderation', () => {
+  it('refuses a user who does not hold moderation:manage', async () => {
+    const [a, b] = [await makeUser(), await makeUser()];
+    const threadId = await createThread(db, a, { participantIds: [b] });
+    const message = await postMessage(db, b, threadId, 'Something inappropriate');
+
+    // Including the campaign/thread author. If a participant could moderate their own
+    // conversation they would never have to be reported, and the report queue would only
+    // ever see disputes.
+    for (const candidate of [a, b, await makeUser()]) {
+      await expect(
+        removeMessage(db, candidate, message.id, 'Trying it on'),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+
+    const after = await getThread(db, a, threadId, listOpts);
+    expect(after.messages).toHaveLength(1);
+    expect(after.messages[0]?.isRemoved).toBe(false);
+  });
+
   it('hides the body but keeps the row', async () => {
     const [a, b] = [await makeUser(), await makeUser()];
     const threadId = await createThread(db, a, { participantIds: [b] });
     const message = await postMessage(db, b, threadId, 'Something inappropriate');
 
-    await removeMessage(db, await makeUser(), message.id, 'Breaks the rules');
+    const moderator = await makeModerator();
+    const removed = await removeMessage(db, moderator, message.id, 'Breaks the rules');
 
     const thread = await getThread(db, a, threadId, listOpts);
     const row = thread.messages.find((m) => m.id === message.id);
@@ -200,13 +254,28 @@ describe('moderation', () => {
     expect(row).toBeDefined();
     expect(row?.isRemoved).toBe(true);
     expect(row?.removedReason).toBe('Breaks the rules');
+    expect(row?.removedBy).toBe(moderator);
+    expect(removed.isRemoved).toBe(true);
+  });
+
+  it('does not let a moderator read the thread they are moderating', async () => {
+    const [a, b] = [await makeUser(), await makeUser()];
+    const threadId = await createThread(db, a, { participantIds: [b] });
+    await postMessage(db, b, threadId, 'Private business');
+
+    const moderator = await makeModerator();
+    // Deleting from every conversation on the platform should not also mean reading every
+    // conversation on the platform. Otherwise moderation quietly becomes surveillance.
+    await expect(getThread(db, moderator, threadId, listOpts)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
   });
 
   it('refuses to remove twice', async () => {
     const [a, b] = [await makeUser(), await makeUser()];
     const threadId = await createThread(db, a, { participantIds: [b] });
     const message = await postMessage(db, b, threadId, 'Once');
-    const moderator = await makeUser();
+    const moderator = await makeModerator();
 
     await removeMessage(db, moderator, message.id, 'First');
     await expect(removeMessage(db, moderator, message.id, 'Second')).rejects.toMatchObject({
@@ -216,7 +285,7 @@ describe('moderation', () => {
 
   it('returns 404 for a message that does not exist', async () => {
     await expect(
-      removeMessage(db, await makeUser(), randomUUID(), 'Nothing to remove'),
+      removeMessage(db, await makeModerator(), randomUUID(), 'Nothing to remove'),
     ).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });

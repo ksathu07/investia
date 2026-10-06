@@ -36,6 +36,13 @@ import { GET as aiTwinRoute } from '@/app/api/ai-twin/route';
 import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/route';
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
 import { GET as messagesRoute, POST as messagesCreateRoute } from '@/app/api/messages/route';
+import { GET as adminCampaignsListRoute } from '@/app/api/admin/support/campaigns/route';
+import { POST as adminCampaignReviewRoute } from '@/app/api/admin/support/campaigns/[id]/review/route';
+import { POST as adminMessageRemoveRoute } from '@/app/api/admin/messages/[id]/remove/route';
+import { POST as supportCampaignsCreateRoute } from '@/app/api/support/campaigns/route';
+import { roleCapabilities, roles, userRoles } from '@/server/db/schema/identity';
+import { eq } from 'drizzle-orm';
+import { REQUIRED_RISK_DISCLOSURE_VERSION } from '@/server/modules/support/state-machine';
 import {
   DELETE as messageDeleteRoute,
   GET as messageGetRoute,
@@ -1866,5 +1873,182 @@ describe('messaging API', () => {
       params({ id: threadId }),
     );
     expect(response.status).toBe(403);
+  });
+});
+
+describe('admin review surface', () => {
+  // The routes here decide whether copy becomes a money-raising campaign, and whether a
+  // message body is hidden. Both are gated on capabilities that no default role holds, so
+  // the interesting cases are the refusals.
+
+  const grantCapability = async (
+    userId: string,
+    code: string,
+    capability: string,
+  ): Promise<void> => {
+    const db = await getDb();
+    const [existing] = await db.select({ id: roles.id }).from(roles).where(eq(roles.code, code)).limit(1);
+    const roleId = existing?.id ?? (await db.insert(roles).values({ code, label: code }).returning())[0]!.id;
+    if (!existing) await db.insert(roleCapabilities).values({ roleId, capability });
+    await db.insert(userRoles).values({ userId, roleId }).onConflictDoNothing();
+  };
+
+  const userIdOf = async (session: TestSession): Promise<string> => {
+    const body = (await (
+      await sessionRoute(buildRequest('GET', '/api/auth/session', { session }))
+    ).json()) as { user: { id: string } };
+    return body.user.id;
+  };
+
+  /** Raise a campaign and return its id, via the public create route. */
+  const pendingCampaign = async (owner: TestSession): Promise<string> => {
+    const response = await supportCampaignsCreateRoute(
+      buildRequest('POST', '/api/support/campaigns', {
+        session: owner,
+        body: {
+          title: 'Fund an accessible ledger',
+          description: 'Funds 40 hours of work on an open-source double-entry ledger.',
+          supportKind: 'GRANT',
+          targetAmount: 40_000,
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { data: { id: string } }).data.id;
+  };
+
+  it('keeps the review queue away from users who cannot review', async () => {
+    const queue = await adminCampaignsListRoute(
+      buildRequest('GET', '/api/admin/support/campaigns', { session: await signedIn() }),
+      params({}),
+    );
+    expect(queue.status).toBe(403);
+
+    expect(
+      (
+        await adminCampaignsListRoute(buildRequest('GET', '/api/admin/support/campaigns'), params({}))
+      ).status,
+    ).toBe(401);
+  });
+
+  it('lists pending campaigns oldest first for a reviewer', async () => {
+    const reviewer = await signedIn();
+    await grantCapability(await userIdOf(reviewer), 'CAMPAIGN_REVIEWER', 'support:review');
+    const first = await pendingCampaign(await signedIn());
+    const second = await pendingCampaign(await signedIn());
+
+    const response = await adminCampaignsListRoute(
+      buildRequest('GET', '/api/admin/support/campaigns', { session: reviewer }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+const rows = ((await response.json()) as { data: { id: string }[] }).data;
+    expect(rows.some((row) => row.id === first && row.id === second)).toBe(false);
+    const ids = rows.map((row) => row.id);
+    expect(ids).toContain(first);
+    expect(ids.indexOf(first)).toBeLessThan(ids.indexOf(second));
+  });
+
+  it('refuses a review from the campaign owner', async () => {
+    const owner = await signedIn();
+    await grantCapability(await userIdOf(owner), 'SELF_REVIEWER', 'support:review');
+    const campaignId = await pendingCampaign(owner);
+
+// Having the capability is not enough if you are the person asking. Otherwise review
+    // collapses into publish and the queue becomes a formality.
+    const response = await adminCampaignReviewRoute(
+      buildRequest('POST', `/api/admin/support/campaigns/${campaignId}/review`, {
+        session: owner,
+        body: { decision: 'APPROVE' },
+      }),
+      params({ id: campaignId }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('refuses a review from a user without the capability', async () => {
+    const campaignId = await pendingCampaign(await signedIn());
+
+    const response = await adminCampaignReviewRoute(
+      buildRequest('POST', `/api/admin/support/campaigns/${campaignId}/review`, {
+        session: await signedIn(),
+        body: { decision: 'APPROVE' },
+      }),
+      params({ id: campaignId }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('rejects a rejection with no note before it reaches the service', async () => {
+    const reviewer = await signedIn();
+    await grantCapability(await userIdOf(reviewer), 'NOTE_REVIEWER', 'support:review');
+    const campaignId = await pendingCampaign(await signedIn());
+
+    const response = await adminCampaignReviewRoute(
+      buildRequest('POST', `/api/admin/support/campaigns/${campaignId}/review`, {
+        session: reviewer,
+        body: { decision: 'REJECT' },
+      }),
+      params({ id: campaignId }),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('approves with the disclosure attached', async () => {
+    const reviewer = await signedIn();
+    await grantCapability(await userIdOf(reviewer), 'APPROVE_REVIEWER', 'support:review');
+    const campaignId = await pendingCampaign(await signedIn());
+
+    const response = await adminCampaignReviewRoute(
+      buildRequest('POST', `/api/admin/support/campaigns/${campaignId}/review`, {
+        session: reviewer,
+        body: { decision: 'APPROVE', note: 'Scope reads clearly.' },
+      }),
+      params({ id: campaignId }),
+    );
+    expect(response.status).toBe(200);
+
+    const row = ((await response.json()) as { data: Record<string, unknown> }).data;
+    expect(row.state).toBe('APPROVED');
+    expect(row.isPublic).toBe(true);
+    expect(row.riskDisclosureVersion).toBe(REQUIRED_RISK_DISCLOSURE_VERSION);
+  });
+
+  it('refuses message removal without moderation:manage', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    const created = await messagesCreateRoute(
+      buildRequest('POST', '/api/messages', {
+        session: a,
+        body: { participantIds: [await userIdOf(b)], initialMessage: 'Something inappropriate' },
+      }),
+      params({}),
+    );
+    const threadId = ((await created.json()) as { data: { id: string } }).data.id;
+
+    const response = await adminMessageRemoveRoute(
+      buildRequest('POST', `/api/admin/messages/${randomUUID()}/remove`, {
+        session: a,
+        body: { reason: 'This breaches the rules' },
+      }),
+      params({ id: randomUUID() }),
+    );
+    expect(response.status).toBe(403);
+    expect(threadId).toBeTruthy();
+  });
+
+  it('requires a real reason to remove a message', async () => {
+    const moderator = await signedIn();
+    await grantCapability(await userIdOf(moderator), 'MSG_MODERATOR', 'moderation:manage');
+
+    const response = await adminMessageRemoveRoute(
+      buildRequest('POST', `/api/admin/messages/${randomUUID()}/remove`, {
+        session: moderator,
+        body: { reason: 'bad' },
+      }),
+      params({ id: randomUUID() }),
+    );
+    expect(response.status).toBe(422);
   });
 });

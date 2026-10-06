@@ -1,0 +1,5 @@
+ALTER TABLE "support_campaigns" ADD COLUMN "reviewed_by" uuid;--> statement-breakpoint
+ALTER TABLE "support_campaigns" ADD COLUMN "reviewed_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "support_campaigns" ADD CONSTRAINT "support_campaigns_reviewed_by_users_id_fk" FOREIGN KEY ("reviewed_by") REFERENCES "public"."users"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "support_campaigns" ADD CONSTRAINT "support_campaigns_public_requires_disclosure" CHECK ("support_campaigns"."is_public" = false or "support_campaigns"."risk_disclosure_version" is not null);--> statement-breakpoint
+ALTER TABLE "support_campaigns" ADD CONSTRAINT "support_campaigns_approved_is_public" CHECK ("support_campaigns"."state" <> 'APPROVED' or "support_campaigns"."is_public" = true);

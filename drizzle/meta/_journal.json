@@ -43,6 +43,13 @@
       "when": 1791256179719,
       "tag": "0005_awesome_power_pack",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1791265787098,
+      "tag": "0006_admin_review_invariants",
+      "breakpoints": true
     }
   ]
 }

@@ -88,8 +88,12 @@ export const supportCampaigns = pgTable(
       .notNull()
       .default('SELF_REPORTED'),
     isPublic: boolean('is_public').notNull().default(false),
-    /** Mandatory on every investor-facing surface; enforced by the UI component. */
+    /** Set together with `isPublic`, and paired by `support_campaigns_public_requires_disclosure`. */
     riskDisclosureVersion: varchar('risk_disclosure_version', { length: 16 }),
+
+    /** Who reviewed this campaign, and when. Null until somebody has looked at it. */
+    reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
 
     isDemo: boolean('is_demo').notNull().default(false),
     ...timestamps,
@@ -105,6 +109,17 @@ export const supportCampaigns = pgTable(
     check(
       'support_campaigns_no_investment_kind',
       sql`${table.supportKind} <> 'FINANCIAL_INVESTMENT_DISABLED' or ${table.paymentProvider} is null`,
+    ),
+    // The disclosure is not a UI concern. A campaign that is public without the version
+    // attached is collecting support against terms the contributor never saw, so the
+    // pairing is a database invariant rather than something a component remembers to render.
+    check(
+      'support_campaigns_public_requires_disclosure',
+      sql`${table.isPublic} = false or ${table.riskDisclosureVersion} is not null`,
+    ),
+    check(
+      'support_campaigns_approved_is_public',
+      sql`${table.state} <> 'APPROVED' or ${table.isPublic} = true`,
     ),
   ],
 );

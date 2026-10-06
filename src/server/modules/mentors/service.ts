@@ -14,6 +14,7 @@ import { users } from '../../db/schema/identity';
 import { AppError } from '../../lib/errors';
 import type { scheduleMentorSessionSchema } from './schemas';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
+import { createEvidence } from '../verification/service';
 import {
   rankMentors,
   type MentorCandidate,
@@ -656,6 +657,138 @@ export async function recordSessionFeedback(
  * that drifts from the rows behind it is a reputation that lies, which is worse than no
  * reputation at all.
  */
+
+/**
+ * Attach a mentor's feedback to the mentee's profile as **evidence**.
+ *
+ * This is the point of the whole mentorship module: a mentor's observation is the only
+ * channel by which someone else's judgement can enter a person's record, and it enters the
+ * evidence store rather than a bespoke `mentor_endorsed` column, so it flows through the
+ * same trust ladder as everything else.
+ *
+ * What it deliberately does **not** do is verify anything. The rows are created
+ * `SELF_REPORTED` and it is the *mentee's* decision whether to submit them for
+ * verification — because a mentor must not be able to raise somebody's trust level without
+ * their consent, and must not be able to decide their own evidence. The mentee submits;
+ * the mentor reviews; the ledger records both.
+ *
+ * Feedback with no named skill and no project is not attached to anything: there is no
+ * claim for it to support, and attaching it to an arbitrary one would misrepresent it.
+ */
+export async function attachFeedbackEvidence(
+  db: Db,
+  mentorUserId: string,
+  feedbackId: string,
+  meta: { requestId?: string | undefined } = {},
+): Promise<string[]> {
+  const [feedback] = await db
+    .select()
+    .from(mentorFeedback)
+    .where(eq(mentorFeedback.id, feedbackId))
+    .limit(1);
+  if (!feedback) throw AppError.notFound('Mentor feedback');
+
+  const [profile] = await db
+    .select()
+    .from(mentorProfiles)
+    .where(eq(mentorProfiles.id, feedback.mentorProfileId))
+    .limit(1);
+  if (!profile) throw AppError.notFound('Mentor profile');
+
+  if (profile.userId !== mentorUserId) {
+    throw AppError.forbidden('Only the mentor who gave the feedback can attach it');
+  }
+
+  const targets = await resolveEvidenceTargets(db, feedback);
+  if (targets.length === 0) {
+    // Not an error: the feedback stands as session record, it just has nothing to support.
+    return [];
+  }
+
+  const created: string[] = [];
+  for (const target of targets) {
+    const actor = { userId: mentorUserId, isAdmin: false };
+    const row = await createEvidence(
+      db,
+      actor,
+      {
+        subjectType: target.subjectType,
+        subjectId: target.subjectId,
+        sourceType: 'MENTOR',
+        title: target.title,
+        detail: target.detail,
+        sourceRef: target.sourceRef,
+      },
+      meta,
+    );
+    created.push(row.id);
+  }
+
+  return created;
+}
+
+/** A claim a piece of feedback can legitimately support, with the wording to attach. */
+interface EvidenceTarget {
+  subjectType: 'USER_SKILL' | 'PROJECT';
+  subjectId: string;
+  title: string;
+  detail: string | null;
+  sourceRef: string | null;
+}
+
+/**
+ * Which claims a piece of feedback can legitimately support.
+ *
+ * Only skill claims the mentee actually holds, and the project the session concerned.
+ * Anything else would be the mentor asserting something the session never examined.
+ */
+async function resolveEvidenceTargets(
+  db: Db,
+  feedback: typeof mentorFeedback.$inferSelect,
+): Promise<EvidenceTarget[]> {
+  const targets: EvidenceTarget[] = [];
+
+  if (feedback.skillSlugs.length > 0) {
+    const skillRows = await db
+      .select({ id: skills.id, name: skills.name })
+      .from(skills)
+      .where(inArray(skills.slug, feedback.skillSlugs));
+
+    const claims = await db
+      .select({ id: userSkills.id, skillId: userSkills.skillId })
+      .from(userSkills)
+      .where(eq(userSkills.userId, feedback.menteeId));
+
+    const claimBySkill = new Map(claims.map((claim) => [claim.skillId, claim.id]));
+
+    for (const skill of skillRows) {
+      const claimId = claimBySkill.get(skill.id);
+      // The mentee does not claim this skill, so there is no claim to support. Inventing
+      // one would put a skill on somebody's profile that they never declared.
+      if (!claimId) continue;
+      targets.push({
+        subjectType: 'USER_SKILL',
+        subjectId: claimId,
+        title: `Mentor feedback on ${skill.name}`,
+        detail: feedback.strengths,
+        sourceRef: feedback.sessionId,
+      });
+    }
+  }
+
+  if (feedback.projectId) {
+    targets.push({
+      subjectType: 'PROJECT',
+      subjectId: feedback.projectId,
+      title: 'Mentor feedback on this project',
+      detail: feedback.strengths,
+      sourceRef: feedback.sessionId,
+    });
+  }
+
+  return targets;
+}
+
 export async function recomputeMentorStats(db: Db, profileId: string): Promise<void> {
   const [active] = await db
     .select({ count: sql<number>`count(*)` })

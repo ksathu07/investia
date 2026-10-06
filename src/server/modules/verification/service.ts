@@ -210,7 +210,53 @@ export async function canWriteEvidenceFor(
     return membership.length > 0;
   }
 
-  return false;
+  // An accepted mentorship is standing to observe someone's work, so a mentor may attach
+  // an observation to that mentee's own claims. This is deliberately narrow: it requires an
+  // ACCEPTED request between these two specific people, and it grants *attachment* only.
+  // It confers no trust level whatsoever — the rows land `SELF_REPORTED`, and only the
+  // mentee can submit them for verification. A mentor must never be able to raise
+  // somebody's trust level without their consent.
+  return actorHasActiveMentorshipWith(db, actor.userId, owner.ownerId, subjectType);
+}
+
+/**
+ * True when `actor` is currently mentoring `owner`.
+ *
+ * Kept in this module because ownership is decided here, and a second implementation of
+ * "may this person speak for that claim" elsewhere would eventually disagree with this one.
+ */
+async function actorHasActiveMentorshipWith(
+  db: Db,
+  actorUserId: string,
+  ownerUserId: string,
+  subjectType: SubjectType,
+): Promise<boolean> {
+  // Only claims a mentor would plausibly have observed. A mentor cannot attach an
+  // assessment to somebody's CV or their goals.
+  if (subjectType !== 'USER_SKILL' && subjectType !== 'PROJECT') return false;
+
+  const { mentorProfiles, mentorRequests } = await import('../../db/schema/mentorship');
+
+  const [profile] = await db
+    .select({ id: mentorProfiles.id })
+    .from(mentorProfiles)
+    .where(eq(mentorProfiles.userId, actorUserId))
+    .limit(1);
+  if (!profile) return false;
+
+  const [active] = await db
+    .select({ id: mentorRequests.id })
+    .from(mentorRequests)
+    .where(
+      and(
+        eq(mentorRequests.mentorProfileId, profile.id),
+        eq(mentorRequests.menteeId, ownerUserId),
+        eq(mentorRequests.status, 'ACCEPTED'),
+      ),
+    )
+    .limit(1);
+
+  return active !== undefined;
 }
 
 /* -------------------------------------------------------------------------- */

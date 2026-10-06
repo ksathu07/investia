@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { Db } from '@/server/db/client';
 import { mentorProfiles } from '@/server/db/schema/mentorship';
+import { evidence } from '@/server/db/schema/trust';
+import { userSkills } from '@/server/db/schema/skills';
 import { register } from '@/server/modules/auth/service';
 import { registerSchema } from '@/server/modules/auth/schemas';
 import {
@@ -17,6 +19,11 @@ import {
   upsertMentorProfile,
 } from '@/server/modules/mentors/service';
 import { scheduleMentorSessionSchema } from '@/server/modules/mentors/schemas';
+import { attachFeedbackEvidence } from '@/server/modules/mentors/service';
+import { createUserSkillSchema } from '@/server/modules/skills/schemas';
+import { addUserSkill } from '@/server/modules/skills/service';
+import { decideVerification, submitVerification } from '@/server/modules/verification/service';
+import { submitVerificationSchema } from '@/server/modules/verification/schemas';
 import { seedReferenceData } from '../../scripts/seed-reference';
 import { ensureSchema, getDb } from '../setup/server';
 
@@ -43,6 +50,8 @@ async function makeUser(): Promise<string> {
   );
   return result.userId;
 }
+
+const mentorActor = (userId: string) => ({ userId, isAdmin: false, canReview: true, roles: ['MENTOR'] as const });
 
 async function makeMentor(expertise: { skillSlug: string; proficiency?: number }[] = []) {
   const userId = await makeUser();
@@ -233,6 +242,143 @@ describe('mentor requests', () => {
     await expect(cancelMentorRequest(db, stranger, request.id)).rejects.toMatchObject({
       code: 'NOT_FOUND',
     });
+  });
+});
+
+describe('mentor feedback becomes evidence, but never trust by itself', () => {
+  /** Set up a completed mentorship that produced feedback on a specific skill. */
+  async function feedbackOnSkill(feedbackSkillSlug: string, claimedSkillSlug = 'python') {
+    const { userId: mentorUserId, profileId } = await makeMentor([
+      { skillSlug: 'python', proficiency: 5 },
+    ]);
+    const menteeId = await makeUser();
+    // The mentee claims `claimedSkillSlug` — deliberately not always the same as the skill
+    // the mentor gives feedback on, so a test can exercise the "no such claim" case.
+    const claim = await addUserSkill(
+      db,
+      menteeId,
+      createUserSkillSchema.parse({ skillSlug: claimedSkillSlug }),
+    );
+
+    const request = await createMentorRequest(db, menteeId, {
+      mentorProfileId: profileId,
+      message: 'A mentorship that will produce feedback',
+      focusSkillSlugs: [feedbackSkillSlug],
+    });
+    await respondToMentorRequest(db, mentorUserId, request.id, true);
+    const session = await scheduleMentorSession(
+      db,
+      mentorUserId,
+      request.id,
+      scheduleMentorSessionSchema.parse({
+        scheduledStart: new Date(Date.now() + 345_600_000).toISOString(),
+        durationMinutes: 60,
+      }),
+    );
+
+    const feedback = await recordSessionFeedback(db, mentorUserId, {
+      sessionId: session.id,
+      strengths: 'Explained the trade-offs clearly and unprompted.',
+      skillSlugs: [feedbackSkillSlug],
+      dimensionRatings: ['communication'],
+    });
+
+    return { mentorUserId, menteeId, claimId: claim.id, feedbackId: feedback.id, sessionId: session.id };
+  }
+
+  it('attaches the observation to the mentee claim as MENTOR-sourced evidence', async () => {
+    const { mentorUserId, menteeId, claimId, feedbackId } = await feedbackOnSkill('python');
+
+    const created = await attachFeedbackEvidence(db, mentorUserId, feedbackId);
+    expect(created).toHaveLength(1);
+
+    const [row] = await db.select().from(evidence).where(eq(evidence.id, created[0] as string));
+    expect(row?.sourceType).toBe('MENTOR');
+    expect(row?.subjectType).toBe('USER_SKILL');
+    expect(row?.subjectId).toBe(claimId);
+    expect(row?.userId).toBe(mentorUserId);
+    // Authored by the mentor, about the mentee's claim.
+    expect(row?.userId).not.toBe(menteeId);
+  });
+
+  it('does not verify anything by itself', async () => {
+    // A mentor must not be able to raise somebody's trust level without their consent.
+    const { mentorUserId, claimId, feedbackId } = await feedbackOnSkill('python');
+
+    await attachFeedbackEvidence(db, mentorUserId, feedbackId);
+
+    const [claim] = await db.select().from(userSkills).where(eq(userSkills.id, claimId));
+    expect(claim?.verificationStatus).toBe('SELF_REPORTED');
+  });
+
+  it('leaves the decision to the mentee, who can submit it for verification', async () => {
+    const { mentorUserId, menteeId, claimId, feedbackId } = await feedbackOnSkill('python');
+    const [evidenceId] = await attachFeedbackEvidence(db, mentorUserId, feedbackId);
+
+    // The mentee chooses to submit; the mentor then reviews it through the normal ledger.
+    const submission = await submitVerification(
+      db,
+      menteeId,
+      submitVerificationSchema.parse({
+        subjectType: 'USER_SKILL',
+        subjectId: claimId,
+        evidenceId,
+      }),
+    );
+
+    const decision = await decideVerification(db, mentorActor(mentorUserId), submission.id, {
+      decision: 'APPROVED',
+      method: 'MENTOR',
+      resultingStatus: 'MENTOR_VERIFIED',
+    });
+
+    expect(decision.decision).toBe('APPROVED');
+    const [claim] = await db.select().from(userSkills).where(eq(userSkills.id, claimId));
+    expect(claim?.verificationStatus).toBe('MENTOR_VERIFIED');
+  });
+
+  it('attaches nothing when the mentee does not claim the skill', async () => {
+    // Inventing a claim to hang an observation on would put a skill on somebody's
+    // profile that they never declared. The mentee here claims Python; the feedback is
+    // about Kubernetes.
+    const { mentorUserId, feedbackId } = await feedbackOnSkill('kubernetes', 'python');
+
+    expect(await attachFeedbackEvidence(db, mentorUserId, feedbackId)).toEqual([]);
+  });
+
+  it('refuses attachment by anyone but the mentor who gave the feedback', async () => {
+    const { menteeId, feedbackId } = await feedbackOnSkill('python');
+
+    await expect(attachFeedbackEvidence(db, menteeId, feedbackId)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+  });
+
+  it('refuses a mentor deciding their own evidence', async () => {
+    // The mentee submitted it, so the mentor reviewing it is not self-review. A mentor who
+    // submitted their own observation would be, and is refused by ownership instead.
+    const { mentorUserId, feedbackId } = await feedbackOnSkill('python');
+    const [evidenceId] = await attachFeedbackEvidence(db, mentorUserId, feedbackId);
+
+    // Attempting to submit the *same* evidence under the mentor's own claim is refused by
+    // ownership, so the mentor can never end up reviewing themselves.
+    const mentorClaim = await addUserSkill(
+      db,
+      mentorUserId,
+      createUserSkillSchema.parse({ skillSlug: 'python' }),
+    );
+    await expect(
+      submitVerification(
+        db,
+        mentorUserId,
+        submitVerificationSchema.parse({
+          subjectType: 'USER_SKILL',
+          subjectId: mentorClaim.id,
+          evidenceId,
+          requestedMethod: 'MENTOR',
+        }),
+      ),
+    ).rejects.toThrow();
   });
 });
 

@@ -231,19 +231,30 @@ export async function completeMilestone(db: Db, actorUserId: string, milestoneId
   return setMilestoneStatus(db, milestoneId, 'COMPLETE', { completedAt: new Date() });
 }
 
-/** Verify a completed milestone. Reviewer authority is checked by the caller. */
-export async function verifyMilestone(
-  db: Db,
-  actorUserId: string,
-  milestoneId: string,
-) {
+/**
+ * Verify a completed milestone.
+ *
+ * The campaign owner is refused here rather than at the route, because this is the check
+ * that matters most: a person raising support must never be the person who approves their
+ * own release. Authority itself is the route's capability gate; ownership cannot be
+ * expressed as a capability, so it lives here where a non-HTTP caller cannot skip it.
+ */
+export async function verifyMilestone(db: Db, actorUserId: string, milestoneId: string) {
   const milestone = await getMilestone(db, milestoneId);
+  const campaign = await getCampaign(db, milestone.campaignId);
+  assertNotCampaignOwner(campaign, actorUserId, 'verify');
   assertMilestoneTransition(milestone.status, 'VERIFIED');
   return setMilestoneStatus(db, milestoneId, 'VERIFIED', {
     completedAt: milestone.completedAt ?? new Date(),
     verifiedAt: new Date(),
     verifiedBy: actorUserId,
   });
+}
+
+/** The owner of the campaign a support milestone belongs to. */
+export async function getMilestoneCampaignOwner(db: Db, milestoneId: string): Promise<string> {
+  const milestone = await getMilestone(db, milestoneId);
+  return (await getCampaign(db, milestone.campaignId)).ownerId;
 }
 
 async function setMilestoneStatus(
@@ -367,6 +378,8 @@ export async function assertReleaseAllowed(
 export async function releaseMilestone(db: Db, actorUserId: string, milestoneId: string) {
   const milestone = await getMilestone(db, milestoneId);
   const campaign = await getCampaign(db, milestone.campaignId);
+
+  assertNotCampaignOwner(campaign, actorUserId, 'release support for');
 
   const check = await assertReleaseAllowed(db, milestone, campaign);
   if (!check.allowed) throw AppError.unprocessable(check.reason as string);
@@ -705,6 +718,17 @@ async function journalTransition(
 function assertCampaignOwner(campaign: SupportCampaignRow, actorUserId: string): void {
   if (campaign.ownerId !== actorUserId) {
     throw AppError.forbidden('You do not own this campaign');
+  }
+}
+
+/** The person asking for money must not be the person who approves their own release. */
+function assertNotCampaignOwner(
+  campaign: SupportCampaignRow,
+  actorUserId: string,
+  action: string,
+): void {
+  if (campaign.ownerId === actorUserId) {
+    throw AppError.forbidden(`You cannot ${action} your own support campaign`);
   }
 }
 

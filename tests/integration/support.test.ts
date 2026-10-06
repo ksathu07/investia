@@ -234,12 +234,15 @@ describe('release requires verified work', () => {
     });
     await transitionContribution(db, ownerId, contribution.id, 'APPROVED');
 
-    return { ownerId, campaignId, milestone, contribution };
+    // A separate reviewer. Releasing a campaign you own is exactly the circular approval
+    // the service refuses, so the tests must model somebody else doing it.
+    const reviewerId = await makeUser();
+    return { ownerId, reviewerId, campaignId, milestone, contribution };
   }
 
   it('refuses to release a PLANNED milestone', async () => {
-    const { ownerId, milestone } = await campaignWithMilestone();
-    await expect(releaseMilestone(db, ownerId, milestone.id)).rejects.toMatchObject({
+    const { reviewerId, milestone } = await campaignWithMilestone();
+    await expect(releaseMilestone(db, reviewerId, milestone.id)).rejects.toMatchObject({
       code: 'UNPROCESSABLE',
     });
   });
@@ -247,22 +250,22 @@ describe('release requires verified work', () => {
   it('refuses to release a merely self-declared COMPLETE milestone', async () => {
     // The whole point. The person asking for the money is not the person who gets to
     // approve their own release.
-    const { ownerId, milestone } = await campaignWithMilestone();
+    const { ownerId, reviewerId, milestone } = await campaignWithMilestone();
     await startMilestone(db, ownerId, milestone.id);
     await completeMilestone(db, ownerId, milestone.id);
 
-    await expect(releaseMilestone(db, ownerId, milestone.id)).rejects.toMatchObject({
+    await expect(releaseMilestone(db, reviewerId, milestone.id)).rejects.toMatchObject({
       code: 'UNPROCESSABLE',
     });
   });
 
   it('releases once the milestone is VERIFIED', async () => {
-    const { ownerId, milestone } = await campaignWithMilestone();
+    const { ownerId, reviewerId, milestone } = await campaignWithMilestone();
     await startMilestone(db, ownerId, milestone.id);
     await completeMilestone(db, ownerId, milestone.id);
-    await verifyMilestone(db, (await makeUser()), milestone.id);
+    await verifyMilestone(db, reviewerId, milestone.id);
 
-    const released = await releaseMilestone(db, ownerId, milestone.id);
+    const released = await releaseMilestone(db, reviewerId, milestone.id);
     expect(released.releasedCount).toBeGreaterThan(0);
 
     // 50% of a 40,000 target.
@@ -285,10 +288,22 @@ describe('release requires verified work', () => {
     });
     await startMilestone(db, ownerId, milestone.id);
     await completeMilestone(db, ownerId, milestone.id);
-    await verifyMilestone(db, (await makeUser()), milestone.id);
+    await verifyMilestone(db, await makeUser(), milestone.id);
 
-    await expect(releaseMilestone(db, ownerId, milestone.id)).rejects.toMatchObject({
+    await expect(releaseMilestone(db, await makeUser(), milestone.id)).rejects.toMatchObject({
       code: 'UNPROCESSABLE',
+    });
+  });
+
+  it('refuses the campaign owner releasing their own campaign', async () => {
+    // The circular approval the whole split exists to prevent: the person asking for
+    // money must not be the person who moves it.
+    const { ownerId, milestone } = await campaignWithMilestone();
+    await startMilestone(db, ownerId, milestone.id);
+    await completeMilestone(db, ownerId, milestone.id);
+
+    await expect(verifyMilestone(db, ownerId, milestone.id)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
     });
   });
 });

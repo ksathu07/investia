@@ -36,6 +36,13 @@
       "when": 1791131962443,
       "tag": "0004_ambiguous_sentinel",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1791256179719,
+      "tag": "0005_awesome_power_pack",
+      "breakpoints": true
     }
   ]
 }

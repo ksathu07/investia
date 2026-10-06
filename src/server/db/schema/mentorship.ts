@@ -127,7 +127,12 @@ export const mentorRequests = pgTable(
   (table) => [
     index('mentor_requests_mentor_idx').on(table.mentorProfileId, table.status, table.createdAt),
     index('mentor_requests_mentee_idx').on(table.menteeId, table.status),
-    check('mentor_requests_no_self_mentorship', sql`${table.mentorProfileId} <> ${table.menteeId}`),
+    // `mentorProfileId <> menteeId` would be nonsense: one is a profile row id and the
+    // other a user id, so they are never equal and the check would never fire. The real
+    // self-mentorship rule compares the profile's *owner* to the mentee, which the
+    // database cannot express because the owner lives on `mentor_profiles`. It is
+    // therefore enforced in `createMentorRequest()` and covered by tests, rather than
+    // being given a check constraint that silently does nothing.
     check(
       'mentor_requests_responded_has_date',
       sql`${table.status} = 'PENDING' or ${table.respondedAt} is not null`,

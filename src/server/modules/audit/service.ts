@@ -43,6 +43,14 @@ export const AUDIT_ACTIONS = {
   EVIDENCE_REVOKED: 'evidence.revoked',
   VERIFICATION_SUBMITTED: 'verification.submitted',
   VERIFICATION_DECIDED: 'verification.decided',
+  // mentorship
+  MENTOR_PROFILE_UPDATED: 'mentor.profile.updated',
+  MENTOR_REQUEST_SENT: 'mentor.request.sent',
+  MENTOR_REQUEST_ACCEPTED: 'mentor.request.accepted',
+  MENTOR_REQUEST_DECLINED: 'mentor.request.declined',
+  MENTOR_REQUEST_CANCELLED: 'mentor.request.cancelled',
+  MENTOR_SESSION_SCHEDULED: 'mentor.session.scheduled',
+  MENTOR_FEEDBACK_RECORDED: 'mentor.feedback.recorded',
   // AI
   AI_TWIN_REBUILT: 'ai_twin.rebuilt',
   POTENTIAL_RECOMPUTED: 'potential.recomputed',

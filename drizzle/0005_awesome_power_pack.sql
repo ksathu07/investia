@@ -1,0 +1,1 @@
+ALTER TABLE "mentor_requests" DROP CONSTRAINT "mentor_requests_no_self_mentorship";

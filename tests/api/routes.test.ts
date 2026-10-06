@@ -35,6 +35,11 @@ import { GET as skillsRoute } from '@/app/api/skills/route';
 import { GET as aiTwinRoute } from '@/app/api/ai-twin/route';
 import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/route';
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
+import { GET as opportunitiesRoute, POST as opportunitiesCreateRoute } from '@/app/api/opportunities/route';
+import {
+  GET as opportunityGetRoute,
+  PATCH as opportunityPatchRoute,
+} from '@/app/api/opportunities/[id]/route';
 import { GET as potentialRoute } from '@/app/api/potential/route';
 import { POST as potentialRecomputeRoute } from '@/app/api/potential/recompute/route';
 import { GET as mentorsGetRoute, PUT as mentorsPutRoute } from '@/app/api/mentors/route';
@@ -1519,5 +1524,197 @@ const response = await mentorSuggestionsRoute(
       params({}),
     );
     expect(response.status).toBe(422);
+  });
+});
+
+describe('opportunities API', () => {
+  // A posting is a recommendation surface aimed at real people, so the tests here are
+  // mostly about what is NOT reachable: other people's drafts, other people's ranks.
+
+  // Only mentors, organizations and admins may post. Talent cannot, because
+  // `opportunities:create` is not in the TALENT capability set — and there is a test for
+  // that below, because a talent user being able to post jobs would be a real problem.
+  const poster = () =>
+    registerAndLogin(registerRoute, loginRoute, sessionRoute, { roles: ['TALENT', 'MENTOR'] });
+
+  const postOpportunity = async (session: TestSession, overrides: Record<string, unknown> = {}) => {
+    const response = await opportunitiesCreateRoute(
+      buildRequest('POST', '/api/opportunities', {
+        session,
+        body: {
+          title: 'Backend engineer role',
+          opportunityType: 'JOB',
+          description: 'Build and maintain data services for a small team.',
+          requiredSkillSlugs: ['python'],
+          isRemote: true,
+          ...overrides,
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { data: { id: string; status: string } }).data;
+  };
+
+  it('creates a DRAFT rather than an open posting', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor);
+
+    // Nothing becomes visible the moment it is written.
+    expect(posting.status).toBe('DRAFT');
+  });
+
+  it('never accepts a status on create', async () => {
+    const mentor = await poster();
+    const response = await opportunitiesCreateRoute(
+      buildRequest('POST', '/api/opportunities', {
+        session: mentor,
+        body: {
+          title: 'Self-published role',
+          opportunityType: 'JOB',
+          description: 'Trying to make this visible immediately.',
+          status: 'OPEN',
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('hides a draft from other users', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor);
+
+    const stranger = await signedIn();
+    const response = await opportunityGetRoute(
+      buildRequest('GET', `/api/opportunities/${posting.id}`, { session: stranger }),
+      params({ id: posting.id }),
+    );
+    // 404, not 403: an unpublished posting does not need confirming to exist.
+    expect(response.status).toBe(404);
+  });
+
+  it('publishes only for the poster', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor);
+
+    const stranger = await signedIn();
+    const refused = await opportunityPatchRoute(
+      buildRequest('PATCH', `/api/opportunities/${posting.id}`, {
+        session: stranger,
+        body: { action: 'publish' },
+      }),
+      params({ id: posting.id }),
+    );
+    expect(refused.status).toBe(403);
+
+    const published = await opportunityPatchRoute(
+      buildRequest('PATCH', `/api/opportunities/${posting.id}`, {
+        session: mentor,
+        body: { action: 'publish' },
+      }),
+      params({ id: posting.id }),
+    );
+    expect(published.status).toBe(200);
+  });
+
+  it('refuses to publish something nobody could match', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor, {
+      requiredSkillSlugs: [],
+      isRemote: false,
+    });
+
+    const response = await opportunityPatchRoute(
+      buildRequest('PATCH', `/api/opportunities/${posting.id}`, {
+        session: mentor,
+        body: { action: 'publish' },
+      }),
+      params({ id: posting.id }),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('ranks open postings for the caller only', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor);
+    await opportunityPatchRoute(
+      buildRequest('PATCH', `/api/opportunities/${posting.id}`, {
+        session: mentor,
+        body: { action: 'publish' },
+      }),
+      params({ id: posting.id }),
+    );
+
+    const seeker = await signedIn();
+    const response = await opportunitiesRoute(
+      buildRequest('GET', '/api/opportunities?scope=for-me', { session: seeker }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const rows = (await response.json()).data as {
+      opportunityId: string;
+      limitations: string[];
+    }[];
+    const match = rows.find((row) => row.opportunityId === posting.id);
+    // Every match states that the score is not a prediction of success.
+    expect(match?.limitations.join(' ')).toMatch(/not a prediction of success/i);
+  });
+
+  it('refuses a rank lookup for another person', async () => {
+    const mentor = await poster();
+    const posting = await postOpportunity(mentor);
+
+    const stranger = await signedIn();
+    const response = await opportunityGetRoute(
+      buildRequest('GET', `/api/opportunities/${posting.id}?matches=true`, { session: stranger }),
+      params({ id: posting.id }),
+    );
+    // A rank says something about a candidate; rankings of other people do not belong in
+    // a shared endpoint.
+    expect(response.status).toBe(404);
+  });
+
+  it('rejects an unknown skill rather than dropping it silently', async () => {
+    const mentor = await poster();
+    const response = await opportunitiesCreateRoute(
+      buildRequest('POST', '/api/opportunities', {
+        session: mentor,
+        body: {
+          title: 'Typo in requirements',
+          opportunityType: 'JOB',
+          description: 'A posting whose required skill does not exist.',
+          requiredSkillSlugs: ['not-a-real-skill'],
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('rejects an anonymous request', async () => {
+    const response = await opportunitiesRoute(buildRequest('GET', '/api/opportunities'), params({}));
+    expect(response.status).toBe(401);
+  });
+});
+
+describe('opportunity capability model', () => {
+  it('refuses a talent user the ability to post an opportunity', async () => {
+    // Talent, mentor and investor are all *consumers* of the platform. Letting a talent
+    // account post a job would be a real problem, not a pedantic one.
+    const talent = await signedIn();
+    const response = await opportunitiesCreateRoute(
+      buildRequest('POST', '/api/opportunities', {
+        session: talent,
+        body: {
+          title: 'A role talent should not be posting',
+          opportunityType: 'JOB',
+          description: 'Body text long enough to satisfy the schema minimum length.',
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
   });
 });

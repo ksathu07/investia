@@ -55,6 +55,9 @@ export const AUDIT_ACTIONS = {
   AI_TWIN_REBUILT: 'ai_twin.rebuilt',
   POTENTIAL_RECOMPUTED: 'potential.recomputed',
   AI_QUERY_PERFORMED: 'ai.query.performed',
+  // opportunities
+  OPPUNITY_CREATED: 'opportunity.created',
+  OPPORTUNITY_PUBLISHED: 'opportunity.published',
   // support
   SUPPORT_CAMPAIGN_CREATED: 'support.campaign.created',
   SUPPORT_CONTRIBUTION_CREATED: 'support.contribution.created',

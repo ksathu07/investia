@@ -1,0 +1,48 @@
+import { defineRoute, handlerFor, requires } from '@/server/http/route';
+import { validateJsonBody } from '@/server/http/validate';
+import { dataResponse } from '@/server/http/respond';
+import { createOpportunitySchema, opportunityIdParamSchema } from '@/server/modules/opportunities/schemas';
+import {
+  closeOpportunity,
+  createOpportunity,
+  publishOpportunity,
+} from '@/server/modules/opportunities/service';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * `/api/opportunities/:id` lifecycle.
+ *
+ * `PATCH` with `{ action: 'publish' | 'close' }` — the poster only, enforced in the service.
+ *
+ * Publishing is a separate act from creating, so a posting cannot become visible the moment
+ * it is written. `publishOpportunity()` additionally refuses anything nobody could match —
+ * no required skills and not remote — because a posting that silently matches no one is a
+ * posting with a bug, and the poster should hear about it from the platform.
+ */
+
+const patchRoute = defineRoute(
+  {
+    operationId: 'opportunities.update',
+    auth: requires('opportunities:create'),
+    params: opportunityIdParamSchema,
+  },
+  async ({ auth, db, request, params, requestId }) => {
+    const body = await validateJsonBody(
+      (await import('@/server/modules/opportunities/schemas')).opportunityActionSchema,
+      request,
+    );
+
+    const row =
+      body.action === 'publish'
+        ? await publishOpportunity(db, auth.userId, params.id)
+        : await closeOpportunity(db, auth.userId, params.id);
+
+    return dataResponse({ data: row }, 200, requestId);
+  },
+);
+
+export const PATCH = handlerFor(patchRoute);
+
+export { createOpportunity, requires, defineRoute, handlerFor, createOpportunitySchema };

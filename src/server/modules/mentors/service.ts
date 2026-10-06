@@ -15,6 +15,8 @@ import { AppError } from '../../lib/errors';
 import type { scheduleMentorSessionSchema } from './schemas';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
 import { createEvidence } from '../verification/service';
+import { NOTIFICATION_KEYS } from '../notifications/keys';
+import { notifyQuietly } from '../notifications/service';
 import {
   rankMentors,
   type MentorCandidate,
@@ -308,6 +310,15 @@ export async function createMentorRequest(
     metadata: { mentorProfileId: input.mentorProfileId },
   });
 
+  await notifyQuietly(db, {
+    userId: profile.userId,
+    key: NOTIFICATION_KEYS.MENTOR_REQUEST_RECEIVED,
+    title: 'Somebody asked you to mentor them',
+    body: input.message.slice(0, 300),
+    dedupeKey: `mentorship.requested:${row.id}`,
+    actionUrl: '/mentorship/requests?scope=received',
+  });
+
   return row;
 }
 
@@ -366,6 +377,22 @@ export async function respondToMentorRequest(
   // Recomputed rather than incremented, so the counter cannot drift from the requests that
   // actually justify it.
   await recomputeMentorStats(db, profile.id);
+
+  // The mentee hears back either way. A decline is not silent: somebody who asked for
+  // help deserves to be told, and an unanswered request is indistinguishable from one
+  // that was never seen.
+  await notifyQuietly(db, {
+    userId: request.menteeId,
+    key: accept
+      ? NOTIFICATION_KEYS.MENTOR_REQUEST_ACCEPTED
+      : NOTIFICATION_KEYS.MENTOR_REQUEST_DECLINED,
+    title: accept ? 'A mentor accepted your request' : 'A mentor declined your request',
+    body: accept
+      ? 'You can now schedule a first session.'
+      : responseMessage ?? 'They were not able to take this on right now.',
+    dedupeKey: `mentorship.responded:${requestId}`,
+    actionUrl: '/mentorship/requests',
+  });
 
   await writeAuditLog(db, {
     action: accept ? AUDIT_ACTIONS.MENTOR_REQUEST_ACCEPTED : AUDIT_ACTIONS.MENTOR_REQUEST_DECLINED,

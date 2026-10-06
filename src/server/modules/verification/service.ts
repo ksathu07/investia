@@ -21,6 +21,8 @@ import {
 import { AppError } from '../../lib/errors';
 import { offsetOf } from '../../lib/pagination';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
+import { NOTIFICATION_KEYS } from '../notifications/keys';
+import { notifyQuietly } from '../notifications/service';
 import { recomputeUserSkillEvidence } from '../skills/service';
 import {
   checkMethodAuthority,
@@ -680,6 +682,34 @@ export async function decideVerification(
       .where(eq(verificationSubmissions.id, submissionId));
 
     return record;
+  });
+
+  // The claimant is told what happened. Keyed on the submission and decision so a
+  // retried decision cannot notify them twice about the same event.
+  await notifyQuietly(db, {
+    userId: submission.userId,
+    key:
+      input.decision === 'APPROVED'
+        ? NOTIFICATION_KEYS.VERIFICATION_APPROVED
+        : input.decision === 'REJECTED'
+          ? NOTIFICATION_KEYS.VERIFICATION_REJECTED
+          : NOTIFICATION_KEYS.VERIFICATION_INFO_REQUESTED,
+    title:
+      input.decision === 'APPROVED'
+        ? 'A claim of yours was verified'
+        : input.decision === 'REJECTED'
+          ? 'A claim of yours was not verified'
+          : 'A reviewer asked for more information',
+    body:
+      input.decision === 'NEEDS_INFO'
+        ? 'A reviewer needs something more before they can decide.'
+        : input.decision === 'APPROVED'
+          ? `Your ${input.method.toLowerCase().replace(/_/g, ' ')} verification is now recorded.`
+          : 'The reviewer was unable to verify this claim.',
+    dedupeKey: `verification.decided:${submissionId}:${input.decision}`,
+    subjectType: submission.subjectType,
+    subjectId: submission.subjectId,
+    actionUrl: `/verification/submissions/${submissionId}`,
   });
 
   await writeAuditLog(db, {

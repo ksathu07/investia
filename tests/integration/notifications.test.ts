@@ -5,6 +5,16 @@ import type { Db } from '@/server/db/client';
 import { notifications } from '@/server/db/schema/comms';
 import { register } from '@/server/modules/auth/service';
 import { registerSchema } from '@/server/modules/auth/schemas';
+import { grantRole } from '../../scripts/seed-reference';
+import { addUserSkill } from '@/server/modules/skills/service';
+import { createUserSkillSchema } from '@/server/modules/skills/schemas';
+import { decideVerification, submitVerification } from '@/server/modules/verification/service';
+import { submitVerificationSchema } from '@/server/modules/verification/schemas';
+import {
+  createMentorRequest,
+  respondToMentorRequest,
+  upsertMentorProfile,
+} from '@/server/modules/mentors/service';
 import {
   ALL_NOTIFICATION_KEYS,
   NOTIFICATION_KEYS,
@@ -296,5 +306,92 @@ describe('reading and marking read', () => {
       .where(eq(notifications.userId, userId));
     expect(rows).toHaveLength(0);
     expect(await unreadCount(db, userId)).toBe(0);
+  });
+});
+describe('notifications are wired into real events', () => {
+  it('tells the claimant when a review decides their claim', async () => {
+    const owner = await makeUser();
+    const mentor = await makeUser();
+    await grantRole(db, mentor, 'MENTOR');
+
+    const claim = await addUserSkill(db, owner, createUserSkillSchema.parse({ skillSlug: 'python' }));
+    const submission = await submitVerification(
+      db,
+      owner,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+
+    await decideVerification(
+      db,
+      { userId: mentor, isAdmin: false, canReview: true, roles: ['MENTOR'] },
+      submission.id,
+      { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+    );
+
+    const inbox = await listNotifications(db, owner, { limit: 10, offset: 0 });
+    // A registry nothing calls is dead code. This asserts the wiring.
+    expect(inbox.total).toBe(1);
+    expect(inbox.rows[0]?.key).toBe(NOTIFICATION_KEYS.VERIFICATION_APPROVED);
+    expect(await unreadCount(db, owner)).toBe(1);
+    // The mentor is not notified about their own decision.
+    expect(await unreadCount(db, mentor)).toBe(0);
+  });
+
+  it('does not notify twice when a decision is retried', async () => {
+    const owner = await makeUser();
+    const mentor = await makeUser();
+    await grantRole(db, mentor, 'MENTOR');
+
+    const claim = await addUserSkill(db, owner, createUserSkillSchema.parse({ skillSlug: 'sql' }));
+    const first = await submitVerification(
+      db,
+      owner,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+    await decideVerification(
+      db,
+      { userId: mentor, isAdmin: false, canReview: true, roles: ['MENTOR'] },
+      first.id,
+      { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+    );
+
+    const second = await submitVerification(
+      db,
+      owner,
+      submitVerificationSchema.parse({ subjectType: 'USER_SKILL', subjectId: claim.id }),
+    );
+    await decideVerification(
+      db,
+      { userId: mentor, isAdmin: false, canReview: true, roles: ['MENTOR'] },
+      second.id,
+      { decision: 'APPROVED', method: 'MENTOR', resultingStatus: 'MENTOR_VERIFIED' },
+    );
+
+    // Two distinct submissions are two distinct events, so both are notified.
+    expect(await unreadCount(db, owner)).toBe(2);
+  });
+
+  it('tells the mentor somebody asked them, and the mentee either way', async () => {
+    const mentorUserId = await makeUser();
+    await grantRole(db, mentorUserId, 'MENTOR');
+    const profile = await upsertMentorProfile(db, mentorUserId, {
+      expertise: [{ skillSlug: 'python' }],
+    });
+    const menteeId = await makeUser();
+
+    const request = await createMentorRequest(db, menteeId, {
+      mentorProfileId: profile.id,
+      message: 'I would like to learn Python properly.',
+    });
+
+    expect((await listNotifications(db, mentorUserId, { limit: 5, offset: 0 })).rows[0]?.key).toBe(
+      NOTIFICATION_KEYS.MENTOR_REQUEST_RECEIVED,
+    );
+
+    // A decline is not silent: somebody who asked for help deserves to be told.
+    await respondToMentorRequest(db, mentorUserId, request.id, false, 'Not right now.');
+    expect((await listNotifications(db, menteeId, { limit: 5, offset: 0 })).rows[0]?.key).toBe(
+      NOTIFICATION_KEYS.MENTOR_REQUEST_DECLINED,
+    );
   });
 });

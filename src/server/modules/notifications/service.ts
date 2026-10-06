@@ -6,6 +6,7 @@ import {
   type NotificationRow,
 } from '../../db/schema/comms';
 import { AppError } from '../../lib/errors';
+import { contextLogger, LOG_EVENTS } from '../../lib/logger';
 import {
   isNotificationKey,
   shouldSendEmailNow,
@@ -107,6 +108,34 @@ export async function notify(db: Db, input: NotifyInput): Promise<NotifyResult> 
   if (!row) throw AppError.internal('Failed to create notification');
 
   return { notification: row, deduplicated: false, ...email };
+}
+
+/**
+ * Notify and never let a notification failure break the action that caused it.
+ *
+ * This is the rule that makes it safe to call from inside a service: a user clicking
+ * "approve" must not get a 500 because their inbox table had a problem. The failure is
+ * logged, and the notification is simply absent — the *action* still happened and still
+ * appears in the audit log, which is the record that matters.
+ *
+ * The alternative — letting a notification failure roll back an approval — would mean a
+ * transient delivery problem silently reverted somebody's verification.
+ */
+export async function notifyQuietly(db: Db, input: NotifyInput): Promise<NotifyResult | null> {
+  try {
+    return await notify(db, input);
+  } catch (error) {
+    contextLogger({}).error(
+      {
+        event: LOG_EVENTS.NOTIFICATION_SENT,
+        err: error,
+        notificationKey: String(input.key),
+        userId: input.userId,
+      },
+      'Notification failed; the originating action was not rolled back',
+    );
+    return null;
+  }
 }
 
 /** Resolve preferences and decide, always saying why. */

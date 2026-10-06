@@ -33,6 +33,7 @@ export const LOG_EVENTS = {
   DOCUMENT_UPLOAD: 'document.upload',
   DOCUMENT_EXTRACTED: 'document.extracted',
   JOB_RUN: 'job.run',
+  NOTIFICATION_SENT: 'notification.sent',
   SEED: 'seed',
 } as const;
 

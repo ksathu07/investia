@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–6 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–7 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -9,6 +9,7 @@
 > - Phase 4 (evidence + verification trust layer) → §17.4
 > - Phase 5 (AI Twin + AI layer) → §17.5
 > - Phase 6 (Human Potential Engine) → §17.9
+> - Phase 7 (mentorship) → §17.10
 >
 > Later phases are specified but **not implemented**. §17 records the verified current state.
 
@@ -771,7 +772,7 @@ Generation adds three more enforced properties:
 
 ### 17.7 Not yet built
 
-Phases 7-14. The **schema** for mentorship, opportunities, support,
+Phases 8-14. The **schema** for opportunities, support,
 notifications, messaging, documents, admin and ops exists and is migrated - but the **services, routes
 and UI do not**. Nothing is stubbed or faked; those routes are absent.
 
@@ -826,8 +827,44 @@ storable protected-class attribute. The blanking matters: the forbidden names ap
 the documentation that explains the rule, so scanning raw source would fail on the prose while
 missing a real column added later.
 
-### 17.10 Next action - Phase 7
+### 17.10 Phase 7 - Mentorship
 
-Learning journeys and mentorship: `learning_paths`, `mentor_profiles`, `mentor_requests`,
-`mentor_sessions` and `mentor_feedback`. The engine's `developmentGaps` and
-`recommendedNextActions` are the natural input, and Phase 7 must not turn them into prescriptions.
+| Item | State |
+| --- | --- |
+| Matching | **Delivered.** Pure and fully decomposed into named reasons; at-capacity and unavailable mentors are excluded but still explainable |
+| Profiles | **Delivered.** Opt-in, normalised expertise on the shared taxonomy, no writable reputation field |
+| Requests | **Delivered.** Mentee sends, only the addressed mentor responds, only the mentee withdraws |
+| Sessions | **Delivered.** Double-booking rejected for the mentor's *or* the mentee's diary |
+| Feedback | **Delivered.** Mentor-side observations recorded as named dimensions, not prose |
+| Evidence integration | **Delivered.** Mentor observations enter the Phase 4 evidence store, `SELF_REPORTED` |
+| HTTP surface | **Delivered.** `GET|PUT /api/mentors`, `GET /api/mentors/suggestions`, `GET|POST|PATCH|DELETE /api/mentors/requests` |
+| Tests | **428 passing** (+53 this phase: 15 matching unit, 27 mentorship integration, 11 API) |
+
+Three decisions worth recording:
+
+- **A schema constraint that could never fire, found before writing code.**
+  `mentor_requests_no_self_mentorship` compared `mentorProfileId <> menteeId` — a profile
+  row id against a user id, so the two were never equal and self-mentorship was entirely
+  possible. The real rule compares the profile's *owner* to the mentee, which SQL cannot
+  express because the owner lives on `mentor_profiles`. Migration `0005` dropped the
+  misleading constraint and the rule is enforced in `createMentorRequest()` with a test.
+
+- **Mentor feedback becomes evidence, never trust.** Observations are attached through the
+  Phase 4 evidence store rather than a bespoke `mentor_endorsed` column, so they flow
+  through the same ladder as everything else. They land `SELF_REPORTED`, and only the
+  *mentee* submits them for verification: a mentor must never be able to raise somebody's
+  trust level without their consent, and must never decide their own evidence. This
+  required teaching `canWriteEvidenceFor()` about a new kind of standing rather than
+  bypassing it from the mentors module — a bypass would have left an unchecked path into
+  the evidence store.
+
+- **Discovery and profile are separate routes with separate capabilities.** The first version
+  served both from `GET /api/mentors`, gated on `mentor:manage:own` — which excluded exactly
+  the mentees who need to ask for help. One route cannot serve two roles correctly; the
+  weaker of two gates ends up governing both.
+
+### 17.11 Next action - Phase 8
+
+Opportunities and the compliance-first support system. The rule from §8 carries forward: money
+is recorded as *received support*, never as an investment with an expected return, and
+`FINANCIAL_INVESTMENT_DISABLED` stays in force until a licensed provider and legal review exist.

@@ -37,6 +37,14 @@ import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/rout
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
 import { GET as potentialRoute } from '@/app/api/potential/route';
 import { POST as potentialRecomputeRoute } from '@/app/api/potential/recompute/route';
+import { GET as mentorsGetRoute, PUT as mentorsPutRoute } from '@/app/api/mentors/route';
+import { GET as mentorSuggestionsRoute } from '@/app/api/mentors/suggestions/route';
+import {
+  DELETE as requestsDeleteRoute,
+  GET as requestsGetRoute,
+  PATCH as requestsPatchRoute,
+  POST as requestsPostRoute,
+} from '@/app/api/mentors/requests/route';
 import {
   GET as projectEvidenceGetRoute,
   POST as projectEvidencePostRoute,
@@ -1293,5 +1301,223 @@ describe('potential assessment API', () => {
       (row) => row.dimension === 'project_execution',
     );
     expect(projectExecution?.evidenceCount).toBeGreaterThan(0);
+  });
+});
+
+describe('mentorship API', () => {
+  /** A mentor session with the capability the routes require. */
+  const mentorSession = () =>
+    registerAndLogin(registerRoute, loginRoute, sessionRoute, { roles: ['TALENT', 'MENTOR'] });
+
+  const createProfile = async (session: TestSession, expertise: string[] = ['kubernetes']) => {
+    const response = await mentorsPutRoute(
+      buildRequest('PUT', '/api/mentors', {
+        session,
+        body: {
+          headline: 'Platform engineer',
+          yearsExperience: 8,
+          expertise: expertise.map((skillSlug) => ({ skillSlug, proficiency: 5 })),
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { data: { id: string } }).data;
+  };
+
+it('returns null rather than 404 for a mentor with no profile yet', async () => {
+    // "You have not set up a mentor profile" is a normal state, and the client needs to
+    // tell it apart from a failed lookup.
+    const session = await mentorSession();
+    const response = await mentorsGetRoute(
+      buildRequest('GET', '/api/mentors', { session }),
+      params({}),
+    );
+
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { data: unknown }).data).toBeNull();
+  });
+
+  it('refuses the mentor profile to a non-mentor', async () => {
+    // The profile route is mentor-scoped. Discovery is at /api/mentors/suggestions, which
+    // anyone may use - asking for help should not require privilege.
+    const session = await signedIn();
+    const response = await mentorsGetRoute(
+      buildRequest('GET', '/api/mentors', { session }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('creates a profile and never accepts a reputation field', async () => {
+    const session = await mentorSession();
+    const response = await mentorsPutRoute(
+      buildRequest('PUT', '/api/mentors', {
+        session,
+        body: {
+          headline: 'Mentor',
+          activeMenteeCount: 99,
+          averageRating: 5,
+          ratingCount: 1000,
+          completedSessionCount: 500,
+        },
+      }),
+      params({}),
+    );
+
+    // Strict schema: typing a reputation in is a 422, not a silently ignored field.
+    expect(response.status).toBe(422);
+  });
+
+  it('rejects an unknown skill rather than dropping it', async () => {
+    const session = await mentorSession();
+    const response = await mentorsPutRoute(
+      buildRequest('PUT', '/api/mentors', {
+        session,
+        body: { expertise: [{ skillSlug: 'not-a-real-skill' }] },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('suggests mentors for a stated need, scoped to the caller', async () => {
+    const mentor = await mentorSession();
+    const profile = await createProfile(mentor, ['kubernetes']);
+
+    const mentee = await signedIn();
+const response = await mentorSuggestionsRoute(
+      buildRequest('GET', '/api/mentors/suggestions?skills=kubernetes', { session: mentee }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const rows = (await response.json()).data as { profileId: string; reasons: unknown[] }[];
+    expect(rows.some((row) => row.profileId === profile.id)).toBe(true);
+  });
+
+  it('never lists the whole mentor pool by default', async () => {
+    // A discovery endpoint that listed everyone would turn this into a scrapable
+    // directory of who is available for mentorship.
+    const mentee = await signedIn();
+    const response = await mentorSuggestionsRoute(
+      buildRequest('GET', '/api/mentors/suggestions', { session: mentee }),
+      params({}),
+    );
+    // An empty list is not "every mentor" - it is an incomplete request.
+    expect(response.status).toBe(422);
+  });
+
+  it('runs a full request, respond and withdraw flow', async () => {
+    const mentor = await mentorSession();
+    const profile = await createProfile(mentor, ['kubernetes']);
+    const mentee = await signedIn();
+
+    const sent = await requestsPostRoute(
+      buildRequest('POST', '/api/mentors/requests', {
+        session: mentee,
+        body: {
+          mentorProfileId: profile.id,
+          message: 'I would like to learn Kubernetes properly.',
+          focusSkillSlugs: ['kubernetes'],
+        },
+      }),
+      params({}),
+    );
+    expect(sent.status).toBe(201);
+    const requestId = ((await sent.json()) as { data: { id: string } }).data.id;
+
+    // Only the addressed mentor may respond.
+    const byMentee = await requestsPatchRoute(
+      buildRequest('PATCH', `/api/mentors/requests?id=${requestId}`, {
+        session: mentee,
+        body: { accept: true },
+      }),
+      params({}),
+    );
+    expect(byMentee.status).toBe(403);
+
+    const accepted = await requestsPatchRoute(
+      buildRequest('PATCH', `/api/mentors/requests?id=${requestId}`, {
+        session: mentor,
+        body: { accept: true, responseMessage: 'Happy to help.' },
+      }),
+      params({}),
+    );
+    expect(accepted.status).toBe(200);
+    expect(((await accepted.json()) as { data: { status: string } }).data.status).toBe('ACCEPTED');
+
+    // Only the mentee may withdraw.
+    const byMentor = await requestsDeleteRoute(
+      buildRequest('DELETE', `/api/mentors/requests?id=${requestId}`, { session: mentor }),
+      params({}),
+    );
+    expect(byMentor.status).toBe(404);
+
+    const withdrawn = await requestsDeleteRoute(
+      buildRequest('DELETE', `/api/mentors/requests?id=${requestId}`, { session: mentee }),
+      params({}),
+    );
+    expect(withdrawn.status).toBe(204);
+  });
+
+  it('lists received requests only for somebody with a profile', async () => {
+    const mentor = await mentorSession();
+    const profile = await createProfile(mentor);
+    const mentee = await signedIn();
+
+    await requestsPostRoute(
+      buildRequest('POST', '/api/mentors/requests', {
+        session: mentee,
+        body: {
+          mentorProfileId: profile.id,
+          message: 'Could you help me with Kubernetes?',
+        },
+      }),
+      params({}),
+    );
+
+    const received = await requestsGetRoute(
+      buildRequest('GET', '/api/mentors/requests?scope=received', { session: mentor }),
+      params({}),
+    );
+    expect(received.status).toBe(200);
+    expect(((await received.json()) as { data: unknown[] }).data).toHaveLength(1);
+
+    // A user with no mentor profile has simply never been sent a request. That is not an
+    // authorisation failure.
+    const stranger = await signedIn();
+    const none = await requestsGetRoute(
+      buildRequest('GET', '/api/mentors/requests?scope=received', { session: stranger }),
+      params({}),
+    );
+    expect(none.status).toBe(200);
+    expect(((await none.json()) as { data: unknown[] }).data).toHaveLength(0);
+  });
+
+  it('refuses an anonymous request', async () => {
+    const response = await mentorsGetRoute(buildRequest('GET', '/api/mentors'), params({}));
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects profile creation without the CSRF header', async () => {
+    const session = await mentorSession();
+    const response = await mentorsPutRoute(
+      buildRequest('PUT', '/api/mentors', { session, body: { headline: 'Forged' }, csrf: false }),
+      params({}),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('requires a message worth reading', async () => {
+    const session = await signedIn();
+    const response = await requestsPostRoute(
+      buildRequest('POST', '/api/mentors/requests', {
+        session,
+        body: { mentorProfileId: randomUUID(), message: 'hi' },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
   });
 });

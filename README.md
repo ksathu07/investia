@@ -25,10 +25,12 @@ repository — nothing is claimed that is not built and tested.
 | 4 | Evidence + verification trust layer | **Done** - append-only ledger, revocation |
 | 5 | AI Twin + AI layer | **Done** — deterministic offline provider, prompt registry, grounding, versioned twin |
 | 6 | Human Potential Engine | **Done** — 13 inspectable dimensions, multi-label patterns, no composite score |
-| 7–14 | Learning, mentors, opportunities, support, dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
+| 7 | Mentorship | **Done** — explained matching, consent-first requests, feedback as evidence |
+| 8 | Opportunities + support | Not started (schema exists) |
+| 9–14 | Dashboards, admin, notifications, testing, deployment | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 375 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 428 tests passing, 0 lint errors, 0 type errors, build green.**
 
 ---
 
@@ -47,6 +49,7 @@ called done. **Currently: 375 tests passing, 0 lint errors, 0 type errors, build
 | Evidence | `GET\|POST /api/verification/evidence`, `GET\|POST /api/projects/:id/evidence` |
 | Verification | `GET\|POST /api/verification/submissions`, `GET\|POST /api/verification/submissions/:id`, `POST /api/verification/records/:recordId/revoke` |
 | Potential | `GET /api/potential`, `POST /api/potential/recompute` |
+| Mentorship | `GET\|PUT /api/mentors`, `GET /api/mentors/suggestions?skills=…`, `GET\|POST\|PATCH\|DELETE /api/mentors/requests` |
 | AI Twin | `GET /api/ai-twin`, `POST /api/ai-twin/regenerate`, `GET /api/ai-twin/versions` |
 
 Nine properties hold across all of it:

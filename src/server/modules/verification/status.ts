@@ -57,9 +57,25 @@ export function isTrustLevel(value: string): value is TrustLevel {
 /** A status may be any ladder level, or the non-level outcome `REJECTED`. */
 export type TrustStatus = TrustLevel | 'REJECTED';
 
+/**
+ * Numeric rank of a ladder level.
+ *
+ * Exported so opportunity matching can order verification levels without restating the
+ * ladder. Restating it would be the first step towards the two disagreeing, and a
+ * "minimum verification level" filter that ranks differently from the badge shown
+ * everywhere else would be indefensible.
+ */
+export function rankOfLevel(level: TrustLevel): number {
+  return RANK[level];
+}
+
+function rankOf(status: TrustStatus): number {
+  return isTrustLevel(status) ? RANK[status] : RANK.UNVERIFIED;
+}
+
 /** Rank of a status. `REJECTED` ranks as UNVERIFIED so it can never inflate a level. */
 export function trustRank(status: TrustStatus): number {
-  return isTrustLevel(status) ? RANK[status] : RANK.UNVERIFIED;
+  return rankOf(status);
 }
 
 export function highestTrust(statuses: readonly TrustStatus[]): TrustLevel {

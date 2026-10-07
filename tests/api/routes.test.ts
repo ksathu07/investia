@@ -37,6 +37,10 @@ import { POST as aiTwinRegenerateRoute } from '@/app/api/ai-twin/regenerate/rout
 import { GET as aiTwinVersionsRoute } from '@/app/api/ai-twin/versions/route';
 import { GET as messagesRoute, POST as messagesCreateRoute } from '@/app/api/messages/route';
 import { GET as adminCampaignsListRoute } from '@/app/api/admin/support/campaigns/route';
+import { GET as adminReportsListRoute } from '@/app/api/admin/reports/route';
+import { POST as adminReportsResolveRoute } from '@/app/api/admin/reports/[id]/resolve/route';
+import { GET as reportsListRoute, POST as reportsCreateRoute } from '@/app/api/reports/route';
+import { GET as reportGetRoute } from '@/app/api/reports/[id]/route';
 import { POST as adminCampaignReviewRoute } from '@/app/api/admin/support/campaigns/[id]/review/route';
 import { POST as adminMessageRemoveRoute } from '@/app/api/admin/messages/[id]/remove/route';
 import { POST as supportCampaignsCreateRoute } from '@/app/api/support/campaigns/route';
@@ -2050,5 +2054,226 @@ const rows = ((await response.json()) as { data: { id: string }[] }).data;
       params({ id: randomUUID() }),
     );
     expect(response.status).toBe(422);
+  });
+});
+
+describe('reports API', () => {
+  // The reporting intake and the moderation queue. Most assertions here are about who must
+  // NOT learn something, because a moderation queue's contents are not the platform users'
+  // business and a reported party learning they were reported would end the reporting.
+
+  const grant = async (userId: string, code: string, capability: string): Promise<void> => {
+    const db = await getDb();
+    const [existing] = await db.select({ id: roles.id }).from(roles).where(eq(roles.code, code)).limit(1);
+    const roleId = existing?.id ?? (await db.insert(roles).values({ code, label: code }).returning())[0]!.id;
+    if (!existing) await db.insert(roleCapabilities).values({ roleId, capability });
+    await db.insert(userRoles).values({ userId, roleId }).onConflictDoNothing();
+  };
+
+  const userIdOf = async (session: TestSession): Promise<string> => {
+    const body = (await (
+      await sessionRoute(buildRequest('GET', '/api/auth/session', { session }))
+    ).json()) as { user: { id: string } };
+    return body.user.id;
+  };
+
+const report = async (
+    session: TestSession,
+    targetType: string,
+    targetId: string,
+  ): Promise<string> => {
+    const response = await reportsCreateRoute(
+      buildRequest('POST', '/api/reports', {
+        session,
+        body: {
+          targetType,
+          targetId,
+          reason: 'MISLEADING',
+          description: 'A report filed through the API for testing purposes.',
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { data: { id: string } }).data.id;
+  };
+
+  const ownedProject = async (): Promise<string> => {
+    const session = await signedIn();
+    const created = await projectsCreateRoute(
+      buildRequest('POST', '/api/projects', {
+        session,
+        body: { title: 'Reported project', status: 'IDEA' },
+      }),
+      params({}),
+    );
+    return ((await created.json()) as { data: { id: string } }).data.id;
+  };
+
+  it('lets any signed-in user file a report, with no capability', async () => {
+    const session = await signedIn();
+    const projectId = await ownedProject();
+
+    const response = await reportsCreateRoute(
+      buildRequest('POST', '/api/reports', {
+        session,
+        body: {
+          targetType: 'PROJECT',
+          targetId: projectId,
+          reason: 'MISLEADING',
+          description: 'The summary claims work that was never done.',
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+  });
+
+  it('refuses an anonymous report', async () => {
+    const response = await reportsCreateRoute(
+      buildRequest('POST', '/api/reports', {
+        body: {
+          targetType: 'PROJECT',
+          targetId: randomUUID(),
+          reason: 'SPAM',
+          description: 'Filing a report without being signed in.',
+        },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a report too short to act on', async () => {
+    const session = await signedIn();
+    const response = await reportsCreateRoute(
+      buildRequest('POST', '/api/reports', {
+        session,
+        body: { targetType: 'PROJECT', targetId: await ownedProject(), reason: 'SPAM', description: 'bad' },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('hides a report from everybody but its reporter', async () => {
+    const [reporter, owner] = [await signedIn(), await signedIn()];
+    const projectId = await ownedProject();
+    const reportId = await report(reporter, 'PROJECT', projectId);
+
+const stranger = await reportGetRoute(
+      buildRequest('GET', `/api/reports/${reportId}`, { session: owner }),
+      params({ id: reportId }),
+    );
+    // 404, not 403: a 403 confirms the report exists.
+    expect(stranger.status).toBe(404);
+
+    const mine = await reportGetRoute(
+      buildRequest('GET', `/api/reports/${reportId}`, { session: reporter }),
+      params({ id: reportId }),
+    );
+    expect(mine.status).toBe(200);
+    // Staff identity is not the reporter's business.
+    expect((await mine.json()).data.assignedTo).toBeUndefined();
+  });
+
+  it('lists only the caller reports', async () => {
+    const [reporter, other] = [await signedIn(), await signedIn()];
+    const projectId = await ownedProject();
+    await report(reporter, 'PROJECT', projectId);
+
+    const theirs = await reportsListRoute(
+      buildRequest('GET', '/api/reports', { session: other }),
+      params({}),
+    );
+    expect(((await theirs.json()).data as unknown[]).length).toBe(0);
+
+    const mine = await reportsListRoute(
+      buildRequest('GET', '/api/reports', { session: reporter }),
+      params({}),
+    );
+    expect(((await mine.json()).data as unknown[]).length).toBe(1);
+  });
+
+  it('keeps the moderation queue away from everybody without reports:manage', async () => {
+    const queue = await adminReportsListRoute(
+      buildRequest('GET', '/api/admin/reports', { session: await signedIn() }),
+      params({}),
+    );
+    expect(queue.status).toBe(403);
+
+const anonymous = await adminReportsListRoute(
+      buildRequest('GET', '/api/admin/reports'),
+      params({}),
+    );
+    expect(anonymous.status).toBe(401);
+  });
+
+  it('shows a moderator the queue, oldest first', async () => {
+    const moderator = await signedIn();
+    await grant(await userIdOf(moderator), 'REPORTS_MODERATOR', 'reports:manage');
+
+    const first = await report(await signedIn(), 'PROJECT', await ownedProject());
+    const second = await report(await signedIn(), 'PROJECT', await ownedProject());
+
+    const response = await adminReportsListRoute(
+      buildRequest('GET', '/api/admin/reports', { session: moderator }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const ids = ((await response.json()) as { data: { id: string }[] }).data.map((r) => r.id);
+    expect(ids.indexOf(first)).toBeLessThan(ids.indexOf(second));
+  });
+
+  it('refuses a resolution from a user without reports:manage', async () => {
+    const reporter = await signedIn();
+    const reportId = await report(reporter, 'PROJECT', await ownedProject());
+
+    const response = await adminReportsResolveRoute(
+      buildRequest('POST', `/api/admin/reports/${reportId}/resolve`, {
+        session: reporter,
+        body: { outcome: 'DISMISSED', resolution: 'Closing my own report, thanks.' },
+      }),
+      params({ id: reportId }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('rejects a resolution with no stated decision', async () => {
+    const moderator = await signedIn();
+    await grant(await userIdOf(moderator), 'RESOLVE_MODERATOR', 'reports:manage');
+    const reportId = await report(await signedIn(), 'PROJECT', await ownedProject());
+
+    const response = await adminReportsResolveRoute(
+      buildRequest('POST', `/api/admin/reports/${reportId}/resolve`, {
+        session: moderator,
+        body: { outcome: 'DISMISSED', resolution: 'fine' },
+      }),
+      params({ id: reportId }),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('closes a report and takes it out of the default queue', async () => {
+    const moderator = await signedIn();
+    await grant(await userIdOf(moderator), 'CLOSE_MODERATOR', 'reports:manage');
+    const reportId = await report(await signedIn(), 'PROJECT', await ownedProject());
+
+    const closed = await adminReportsResolveRoute(
+      buildRequest('POST', `/api/admin/reports/${reportId}/resolve`, {
+        session: moderator,
+        body: { outcome: 'RESOLVED', resolution: 'The summary was corrected by its author.' },
+      }),
+      params({ id: reportId }),
+    );
+    expect(closed.status).toBe(200);
+
+    const queue = await adminReportsListRoute(
+      buildRequest('GET', '/api/admin/reports', { session: moderator }),
+      params({}),
+    );
+    const ids = ((await queue.json()) as { data: { id: string }[] }).data.map((r) => r.id);
+    expect(ids).not.toContain(reportId);
   });
 });

@@ -73,6 +73,7 @@ export const AUDIT_ACTIONS = {
   USER_SUSPENDED: 'admin.user.suspended',
   USER_REINSTATED: 'admin.user.reinstated',
   REPORT_RESOLVED: 'admin.report.resolved',
+  REPORT_FILED: 'report.filed',
   // comms
   MESSAGE_SENT: 'message.sent',
   MESSAGE_REMOVED: 'message.removed',

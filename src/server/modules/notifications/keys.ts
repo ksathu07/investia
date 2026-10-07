@@ -40,6 +40,18 @@ export const NOTIFICATION_KEYS = {
   // ---- activity ----
   MESSAGE_RECEIVED: 'message.received',
   DOCUMENT_EXTRACTED: 'document.extracted',
+
+  // ---- reports ----
+  /**
+   * The reporter learns what was decided about their report.
+   *
+   * There is deliberately **no** `report.received` key: a user must never be told they were
+   * reported. The only response that helps is changing behaviour, and if somebody learns the
+   * reporting system works, the reports stop describing what actually happened. That is a
+   * product decision with a privacy consequence, so it belongs here in the registry where it
+   * is visible, rather than in a service that would add it on its own recognisance.
+   */
+  REPORT_RESOLVED: 'report.resolved',
 } as const;
 
 export type NotificationKey = (typeof NOTIFICATION_KEYS)[keyof typeof NOTIFICATION_KEYS];
@@ -173,6 +185,15 @@ const SPECS: Record<NotificationKey, NotificationKeySpec> = {
     label: 'A document was processed',
     emailDefault: false,
     immediate: false,
+  },
+  [NOTIFICATION_KEYS.REPORT_RESOLVED]: {
+    key: NOTIFICATION_KEYS.REPORT_RESOLVED,
+    label: 'A report you filed was reviewed',
+    emailDefault: true,
+    // Email-off would be tempting here on the argument that moderation is not urgent. It is
+    // the opposite: someone who reported harassment and heard nothing is reasonably
+    // entitled to conclude the system ignored them, and to stop reporting.
+    immediate: true,
   },
 };
 

@@ -19,6 +19,8 @@ import {
 import { addUserSkill } from '@/server/modules/skills/service';
 import { createUserSkillSchema } from '@/server/modules/skills/schemas';
 import { createEvidence } from '@/server/modules/verification/service';
+import { listNotifications } from '@/server/modules/notifications/service';
+import { NOTIFICATION_KEYS } from '@/server/modules/notifications/keys';
 import { seedReferenceData } from '../../scripts/seed-reference';
 import { ensureSchema, getDb } from '../setup/server';
 
@@ -280,5 +282,113 @@ describe('opportunity rows', () => {
     expect(Object.keys(row)).not.toContain('matchScore');
     expect(Object.keys(row)).not.toContain('successProbability');
     void opportunities;
+  });
+});
+describe('publishing tells the people it matches', () => {
+  // The only fan-out on this platform. Everything about it is a judgement about how loud to
+  // be: a threshold, a candidate filter, and a score that travels with the notification.
+
+  const notes = (userId: string) => listNotifications(db, userId, { limit: 50, offset: 0 });
+
+  it('notifies a matching candidate, with the reasons attached', async () => {
+const seeker = await makeUser();
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'python' }));
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'postgresql' }));
+
+    const poster = await makeUser();
+    const draft = await createOpportunity(db, poster, {
+      title: 'Backend engineer',
+      opportunityType: 'JOB',
+      description: 'Own the ingestion pipeline.',
+      requiredSkillSlugs: ['python', 'postgresql'],
+    });
+
+    // A draft matches nobody publicly, so it notifies nobody.
+    expect((await notes(seeker)).total).toBe(0);
+
+    await publishOpportunity(db, poster, draft.id);
+
+    const inbox = await notes(seeker);
+    expect(inbox.total).toBe(1);
+    expect(inbox.rows[0]?.key).toBe(NOTIFICATION_KEYS.OPPORTUNITY_MATCH_FOUND);
+// "Matches your profile" with nothing behind it is how a platform tells somebody they
+    // are a fit for something they are not. The reasons and the score travel with it, and
+    // the score is a number rather than a probability.
+    expect(inbox.rows[0]?.body).toMatch(/python/i);
+    expect(inbox.rows[0]?.body).toMatch(/\d+\/100/);
+    expect(inbox.rows[0]?.actionUrl).toContain(draft.id);
+  });
+
+  it('does not notify the poster about their own posting', async () => {
+const poster = await makeUser();
+    await addUserSkill(db, poster, createUserSkillSchema.parse({ skillSlug: 'python' }));
+    await addUserSkill(db, poster, createUserSkillSchema.parse({ skillSlug: 'postgresql' }));
+
+    const draft = await createOpportunity(db, poster, {
+      title: 'Backend engineer',
+      opportunityType: 'JOB',
+      description: 'Own the ingestion pipeline.',
+      requiredSkillSlugs: ['python', 'postgresql'],
+    });
+    await publishOpportunity(db, poster, draft.id);
+
+    expect((await notes(poster)).total).toBe(0);
+  });
+
+  it('stays quiet for a posting the candidate barely overlaps', async () => {
+    const seeker = await makeUser();
+    // Claims one of two required skills. Real overlap, nowhere near enough to interrupt for.
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'python' }));
+
+    const poster = await makeUser();
+    const draft = await createOpportunity(db, poster, {
+      title: 'Infrastructure lead',
+      opportunityType: 'JOB',
+      description: 'Run the cluster.',
+      requiredSkillSlugs: ['python', 'kubernetes', 'docker', 'postgresql'],
+    });
+    await publishOpportunity(db, poster, draft.id);
+
+    expect((await notes(seeker)).total).toBe(0);
+  });
+
+  it('does not fan out for a remote posting with no required skills', async () => {
+    const seeker = await makeUser();
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'python' }));
+
+    const poster = await makeUser();
+    const draft = await createOpportunity(db, poster, {
+      title: 'Generalist',
+      opportunityType: 'JOB',
+      description: 'Whatever is needed.',
+      isRemote: true,
+    });
+    await publishOpportunity(db, poster, draft.id);
+
+    // There is no cheap way to narrow the audience for a posting that matches on nothing,
+    // so the honest thing is to say nothing rather than email the whole user base.
+    expect((await notes(seeker)).total).toBe(0);
+  });
+
+  it('tells a candidate once even if the posting is republished', async () => {
+const seeker = await makeUser();
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'python' }));
+    await addUserSkill(db, seeker, createUserSkillSchema.parse({ skillSlug: 'postgresql' }));
+
+    const poster = await makeUser();
+    const draft = await createOpportunity(db, poster, {
+      title: 'Backend engineer',
+      opportunityType: 'JOB',
+      description: 'Own the ingestion pipeline.',
+      requiredSkillSlugs: ['python', 'postgresql'],
+    });
+    await publishOpportunity(db, poster, draft.id);
+
+    // Close and republish. A re-run of the fan-out must not become a second notification
+    // about the same posting.
+    await closeOpportunity(db, poster, draft.id);
+    await publishOpportunity(db, poster, draft.id);
+
+    expect((await notes(seeker)).total).toBe(1);
   });
 });

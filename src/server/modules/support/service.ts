@@ -14,6 +14,8 @@ import { projectMilestones } from '../../db/schema/projects';
 import { AppError } from '../../lib/errors';
 import { loadAuthorization } from '../../auth/policy';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
+import { NOTIFICATION_KEYS } from '../notifications/keys';
+import { notifyQuietly } from '../notifications/service';
 import {
   assertContributionTransition,
   canTransitionSupportMilestone,
@@ -389,11 +391,27 @@ export async function verifyMilestone(db: Db, actorUserId: string, milestoneId: 
   const campaign = await getCampaign(db, milestone.campaignId);
   assertNotCampaignOwner(campaign, actorUserId, 'verify');
   assertMilestoneTransition(milestone.status, 'VERIFIED');
-  return setMilestoneStatus(db, milestoneId, 'VERIFIED', {
+  const row = await setMilestoneStatus(db, milestoneId, 'VERIFIED', {
     completedAt: milestone.completedAt ?? new Date(),
     verifiedAt: new Date(),
     verifiedBy: actorUserId,
   });
+
+  await notifyQuietly(db, {
+    userId: campaign.ownerId,
+    key: NOTIFICATION_KEYS.SUPPORT_MILESTONE_VERIFIED,
+    title: 'A support milestone was verified',
+    // Names the milestone and not the amount. What a milestone is worth is computed at
+    // release time from real rows, and a number stated here would be a figure that could
+    // drift from the release.
+    body: `"${milestone.title}" was verified by somebody other than you. Funds for it can now be released.`,
+    actionUrl: `/support/milestones/${milestoneId}`,
+    subjectType: 'SUPPORT_MILESTONE',
+    subjectId: milestoneId,
+    dedupeKey: `support.milestone.verified:${milestoneId}`,
+  });
+
+  return row;
 }
 
 /** The owner of the campaign a support milestone belongs to. */
@@ -576,6 +594,53 @@ export async function releaseMilestone(db: Db, actorUserId: string, milestoneId:
     metadata: { releasedContributions: released.releasedCount },
   });
 
+  // Supporters hear about their own money, and the owner hears about the release. The
+  // supporter notification is the whole point of the product: somebody who gave money is
+  // told it moved, by name, with the milestone it moved against.
+  const releasedSupporters = await db
+    .select({ userId: supportContributions.contributorId })
+    .from(supportContributions)
+    .where(
+      and(
+        eq(supportContributions.milestoneId, milestoneId),
+        eq(supportContributions.state, 'RELEASED'),
+      ),
+    );
+
+  const releasedAmount = release.releaseAmount;
+  for (const supporter of releasedSupporters) {
+    await notifyQuietly(db, {
+      userId: supporter.userId,
+      key: NOTIFICATION_KEYS.SUPPORT_MILESTONE_RELEASED,
+      title: 'Support was released for a milestone',
+      body: releasedAmount === null
+        ? `"${milestone.title}" is verified, so the support you recorded against it is now in the released total.`
+        : `${(releasedAmount / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })} ${campaign.currency} was released against "${milestone.title}".`,
+      actionUrl: `/support/campaigns/${campaign.id}`,
+      subjectType: 'SUPPORT_MILESTONE',
+      subjectId: milestoneId,
+      dedupeKey: `support.milestone.released:${milestoneId}`,
+    });
+  }
+
+  if (campaign.ownerId !== actorUserId) {
+    // The same dedupe key as the supporters above, which is correct rather than sloppy:
+    // dedupe is scoped per user, so if the owner also contributed to their own campaign
+    // this second call collapses into the first and they are told once instead of twice.
+    await notifyQuietly(db, {
+      userId: campaign.ownerId,
+      key: NOTIFICATION_KEYS.SUPPORT_MILESTONE_RELEASED,
+      title: 'Support was released for a milestone',
+      body: releasedAmount === null
+        ? `"${milestone.title}" was released. ${released.releasedCount} contribution(s) moved to released.`
+        : `${(releasedAmount / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })} ${campaign.currency} was released against "${milestone.title}".`,
+      actionUrl: `/support/milestones/${milestoneId}`,
+      subjectType: 'SUPPORT_MILESTONE',
+      subjectId: milestoneId,
+      dedupeKey: `support.milestone.released:${milestoneId}`,
+    });
+  }
+
   return released;
 }
 
@@ -600,6 +665,10 @@ export interface CreateContributionInput {
  *
  * Money is recorded as **received support**: the row says who gave what, and says nothing
  * about what they get back beyond the milestone it is earmarked for.
+ *
+ * The campaign owner is notified, and only the owner. Notifying every supporter of every
+ * campaign on the platform would mean telling people about other people's money in a product
+ * whose entire claim is that it does not do that.
  */
 export async function createContribution(
   db: Db,
@@ -684,7 +753,47 @@ export async function createContribution(
     metadata: { campaignId: input.campaignId, type: input.contributionType },
   });
 
+  if (campaign.ownerId !== contributorId) {
+    // Keyed on the contribution, so a retried webhook or a double submit notifies once.
+    await notifyQuietly(db, {
+      userId: campaign.ownerId,
+      key: NOTIFICATION_KEYS.SUPPORT_CONTRIBUTION_RECEIVED,
+      title: 'You received support',
+      body: describeContribution(row),
+      actionUrl: `/support/campaigns/${campaign.id}`,
+      subjectType: 'SUPPORT_CONTRIBUTION',
+      subjectId: row.id,
+      dedupeKey: `support.contribution:${row.id}`,
+    });
+  }
+
   return row;
+}
+
+/**
+ * A supporter-facing sentence for a contribution.
+ *
+ * Deliberately says *support*, never *payment* or *earned*. The amount is the supporter's
+ * own figure and they have already seen it; what the owner needs is who and what kind, not
+ * a number that reads like revenue.
+ */
+function describeContribution(row: {
+  contributionType: string;
+  amount: string | null;
+  currency: string;
+  inKindDescription: string | null;
+  inKindHours: string | null;
+  message: string | null;
+}): string {
+  if (row.contributionType === 'MONETARY' && row.amount !== null) {
+    const major = Number(row.amount) / 100;
+    return `Monetary support of ${major.toLocaleString('en-IN', { maximumFractionDigits: 2 })} ${row.currency} was recorded against your campaign.`;
+  }
+  if (row.contributionType === 'IN_KIND') {
+    const hours = row.inKindHours === null ? '' : ` (${row.inKindHours} hours)`;
+    return `In-kind support was recorded: ${row.inKindDescription ?? 'contribution'}${hours}.`;
+  }
+  return row.message ? `Advisory support was recorded: ${row.message}` : 'Advisory support was recorded.';
 }
 
 /** Move a contribution to a new state, with the transition journalled. */
@@ -832,6 +941,25 @@ export async function raiseDispute(
     targetId: row.id,
     metadata: { contributionId, reason },
   });
+
+  // The other party, and only the other party. A dispute can be raised by the supporter or
+  // by the campaign owner, and whoever did not raise it is the one who needs to know that
+  // money has stopped moving.
+  const counterpartId =
+    actorUserId === contribution.contributorId ? campaign.ownerId : contribution.contributorId;
+
+  if (counterpartId !== actorUserId) {
+    await notifyQuietly(db, {
+      userId: counterpartId,
+      key: NOTIFICATION_KEYS.SUPPORT_DISPUTE_RAISED,
+      title: 'A support dispute was raised',
+      body: `A dispute was raised against "${campaign.title}" (${reason}). The contribution no longer counts toward the raised total while it is open.`,
+      actionUrl: `/support/campaigns/${campaign.id}`,
+      subjectType: 'SUPPORT_DISPUTE',
+      subjectId: row.id,
+      dedupeKey: `support.dispute.raised:${row.id}`,
+    });
+  }
 
   return row;
 }

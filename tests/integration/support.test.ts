@@ -23,6 +23,8 @@ import {
   verifyMilestone,
 } from '@/server/modules/support/service';
 import { REQUIRED_RISK_DISCLOSURE_VERSION } from '@/server/modules/support/state-machine';
+import { NOTIFICATION_KEYS } from '@/server/modules/notifications/keys';
+import { listNotifications } from '@/server/modules/notifications/service';
 import { seedReferenceData } from '../../scripts/seed-reference';
 import { ensureSchema, getDb } from '../setup/server';
 
@@ -603,5 +605,131 @@ await expect(
     expect(ids.indexOf(first.id)).toBeGreaterThanOrEqual(0);
     // Newest-first would bury the request whose creator is longest waiting for an answer.
     expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(second.id));
+  });
+});
+
+describe('notifications are wired into support', () => {
+  // Phase 9 declared 18 keys and wired the verification and mentorship ones. Support is where
+  // the absence would actually be felt: these are the events a person gave the platform money
+  // for.
+
+  const notes = (userId: string) => listNotifications(db, userId, { limit: 50, offset: 0 });
+
+  it('tells the campaign owner about support, and only the owner', async () => {
+    const { ownerId, campaignId } = await makeCampaign();
+
+    await createContribution(db, await makeUser(), {
+      campaignId,
+      contributionType: 'IN_KIND',
+      inKindDescription: 'Review work',
+    });
+
+    const owner = await notes(ownerId);
+    expect(owner.total).toBe(1);
+    expect(owner.rows[0]?.key).toBe(NOTIFICATION_KEYS.SUPPORT_CONTRIBUTION_RECEIVED);
+    // Support is not revenue. Copy that reads like income would be the platform quietly
+    // becoming the thing it exists to avoid.
+    expect(owner.rows[0]?.body).not.toMatch(/revenue|profit|earned|roi/i);
+  });
+
+  it('does not notify a supporter about their own contribution', async () => {
+    const { campaignId } = await makeCampaign();
+    const supporter = await makeUser();
+
+    await createContribution(db, supporter, {
+      campaignId,
+      contributionType: 'IN_KIND',
+      inKindDescription: 'Review work',
+    });
+
+    expect((await notes(supporter)).total).toBe(0);
+  });
+
+  it('tells the owner when a milestone is verified', async () => {
+    const { ownerId, campaignId } = await makeCampaign();
+    const milestoneId = (
+      await addMilestone(db, ownerId, campaignId, { title: 'Design review', releasePercent: 50 })
+    ).id;
+
+    await startMilestone(db, ownerId, milestoneId);
+    await completeMilestone(db, ownerId, milestoneId);
+    await verifyMilestone(db, await makeUser(), milestoneId);
+
+    const owner = await notes(ownerId);
+    expect(owner.total).toBe(1);
+    expect(owner.rows[0]?.key).toBe(NOTIFICATION_KEYS.SUPPORT_MILESTONE_VERIFIED);
+  });
+
+it('tells every supporter their money moved, by name', async () => {
+    const { ownerId, campaignId } = await makeCampaign();
+    // Monetary support needs a provider, which is the invariant the whole module rests on.
+    await db
+      .update(supportCampaigns)
+      .set({ paymentProvider: 'razorpay' })
+      .where(eq(supportCampaigns.id, campaignId));
+
+    const milestone = await addMilestone(db, ownerId, campaignId, {
+      title: 'Design review',
+      releasePercent: 100,
+    });
+
+    const [first, second] = [await makeUser(), await makeUser()];
+    for (const contributor of [first, second]) {
+      const row = await createContribution(db, contributor, {
+        campaignId,
+        contributionType: 'MONETARY',
+        amount: 2_500,
+        milestoneId: milestone.id,
+      });
+      await transitionContribution(db, ownerId, row.id, 'APPROVED');
+    }
+
+    await startMilestone(db, ownerId, milestone.id);
+    await completeMilestone(db, ownerId, milestone.id);
+    await verifyMilestone(db, await makeUser(), milestone.id);
+    await releaseMilestone(db, await makeUser(), milestone.id);
+
+    // The whole point of the product: somebody who gave money is told it moved, against the
+    // milestone it moved for.
+    for (const supporter of [first, second]) {
+      const inbox = await notes(supporter);
+      const released = inbox.rows.filter(
+        (row) => row.key === NOTIFICATION_KEYS.SUPPORT_MILESTONE_RELEASED,
+      );
+      expect(released.length).toBe(1);
+      expect(released[0]?.body).toContain('Design review');
+    }
+  });
+
+  it('tells the other party about a dispute, and not the person who raised it', async () => {
+    const { ownerId, campaignId } = await makeCampaign();
+    const supporter = await makeUser();
+    const contribution = await createContribution(db, supporter, {
+      campaignId,
+      contributionType: 'IN_KIND',
+      inKindDescription: 'Review work',
+    });
+
+    await raiseDispute(db, supporter, contribution.id, 'OTHER', 'The work was not delivered.');
+
+    const ownerInbox = await notes(ownerId);
+    expect(
+      ownerInbox.rows.some((row) => row.key === NOTIFICATION_KEYS.SUPPORT_DISPUTE_RAISED),
+    ).toBe(true);
+    expect(
+      (await notes(supporter)).rows.some((row) => row.key === NOTIFICATION_KEYS.SUPPORT_DISPUTE_RAISED),
+    ).toBe(false);
+  });
+
+  it('does not notify the campaign owner about their own contribution', async () => {
+    const { ownerId, campaignId } = await makeCampaign();
+
+    await createContribution(db, ownerId, {
+      campaignId,
+      contributionType: 'IN_KIND',
+      inKindDescription: 'My own time',
+    });
+
+    expect((await notes(ownerId)).total).toBe(0);
   });
 });

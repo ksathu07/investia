@@ -10,6 +10,8 @@ import { skills, userSkills } from '../../db/schema/skills';
 import { evidence } from '../../db/schema/trust';
 import { AppError } from '../../lib/errors';
 import { AUDIT_ACTIONS, writeAuditLog } from '../audit/service';
+import { NOTIFICATION_KEYS } from '../notifications/keys';
+import { notifyQuietly } from '../notifications/service';
 import { trustRank } from '../verification/status';
 import {
   rankOpportunities,
@@ -147,8 +149,99 @@ export async function publishOpportunity(
     .returning();
 
   if (!row) throw AppError.internal('Failed to publish opportunity');
+
+  await notifyMatchesForOpportunity(db, row, opportunity);
+
   return row;
 }
+
+/**
+ * The minimum a match must score before anybody is told about it, on the matcher's 0-100 scale.
+ *
+ * Without a floor, publishing one broad posting would interrupt every user on the platform,
+ * and a notification for a thin overlap is worse than none: people learn to dismiss them,
+ * and then dismiss the real one.
+ *
+ * 25 is chosen against how `scoreOpportunity` actually adds up — 14 per matched required
+ * skill capped at 40, 18 per verified match capped at 35 — so it sits above a single
+ * unverified skill and below two. Anything below that is overlap the user can find by
+ * browsing, and anything above it needs somebody with more than one skill claimed to clear.
+ */
+const MATCH_NOTIFY_THRESHOLD = 25;
+
+/**
+ * Tell people a newly published opportunity matches them.
+ *
+ * Runs over the people who actually claim something, so it is proportional to the size of the
+ * user base rather than to the size of a fan-out table. Every notification carries the match
+ * score and its reasons, because a recommendation whose strength is hidden is how a platform
+ * ends up telling somebody they are a fit for something they are not.
+ *
+ * `OPPORTUNITY_MATCH_FOUND` is email-off by default, so this stays a quiet in-app nudge
+ * unless somebody asks for more.
+ */
+async function notifyMatchesForOpportunity(
+  db: Db,
+  published: OpportunityRow,
+  draft: OpportunityRow,
+): Promise<void> {
+  const requirement: OpportunityRequirement = {
+    id: published.id,
+    title: published.title,
+    requiredSkillSlugs: published.requiredSkillSlugs,
+    preferredSkillSlugs: published.preferredSkillSlugs,
+    minVerificationLevel: published.minVerificationLevel,
+    isRemote: published.isRemote,
+    locations: published.location ? [published.location] : [],
+    deadline: published.applicationDeadline,
+    openingsCount: published.openingsCount,
+    organizationId: published.organizationId,
+    verificationStatus: published.verificationStatus,
+  };
+
+  // A remote posting with no required skills matches on location and nothing else, so
+  // there is no cheap way to narrow the audience and the honest thing is to skip the
+  // fan-out rather than notify every user on the platform.
+  const relevant = [...new Set(requirement.requiredSkillSlugs)];
+  if (relevant.length === 0) return;
+
+  // Only people claiming one of those skills can match. Ranking every profile on the
+  // platform to tell them they match nothing would be correct and needlessly expensive.
+  const candidates = await db
+    .selectDistinct({ userId: userSkills.userId })
+    .from(userSkills)
+    .innerJoin(skills, eq(userSkills.skillId, skills.id))
+    .where(inArray(skills.slug, relevant));
+
+  for (const candidate of candidates) {
+    if (candidate.userId === draft.postedBy) continue;
+
+    const profile = await loadCandidateProfile(db, candidate.userId);
+    const [match] = rankOpportunities(profile, [requirement]);
+    if (!match || match.score < MATCH_NOTIFY_THRESHOLD) continue;
+
+    await notifyQuietly(db, {
+      userId: candidate.userId,
+      key: NOTIFICATION_KEYS.OPPORTUNITY_MATCH_FOUND,
+      title: 'An opportunity matches your profile',
+      // The reasons travel with the notification. "Matches your profile" with nothing behind
+      // it is an assertion; "matches on 3 verified skills you claim, 60%" is inspectable.
+      // The score is stated as a number and never as a probability, and the reasons come
+      // with it. "Matches your profile at 75/100 because you claim 3 of 4 required skills
+      // and two are verified" is inspectable; a percentage success figure would be a lie.
+      body: `"${published.title}" matches your profile (${match.score}/100, ${match.confidence.toLowerCase()} confidence). ${match.reasons.map((r) => r.detail).join(' ')}`,
+      actionUrl: `/opportunities/${published.id}`,
+      subjectType: 'OPPORTUNITY',
+      subjectId: published.id,
+      // One per opportunity per person, forever: a re-publish or a re-run of this fan-out
+      // must not become a second notification about the same posting.
+      dedupeKey: `opportunity.match:${published.id}`,
+      payload: { score: match.score, confidence: match.confidence },
+    });
+  }
+}
+
+
 
 export async function closeOpportunity(
   db: Db,

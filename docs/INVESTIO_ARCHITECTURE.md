@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–11 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–12 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -14,8 +14,9 @@
 > - Phase 9 (notifications, messaging, admin review) → §17.11
 > - Phase 10 (remaining notifications, reports, documents, dashboard) → §17.12
 > - Phase 11 (schema gate, search, backup/restore) → §17.13
+> - Phase 12 (UI) → §17.14
 >
-> Phase 12 (UI) is the remaining work. §17 records the verified current state.
+> §17.15 records what is deliberately **not** built, and why.
 
 ---
 
@@ -1055,10 +1056,83 @@ table is in the manifest and is noticed. Password hashes are now included, the f
 `email_verification_tokens` and `rate_limit_buckets` are excluded wholesale with a reason each;
 a session token hash is a live credential.
 
-### 17.14 Next action - Phase 12
+### 17.14 Phase 12 - The UI
 
-The UI. Everything behind it is built and tested; there is no client. Verified state after
-Phase 11: **726 tests passing**, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check
-constraints, 208 indexes, 771 columns, migrations `0000`–`0007`. `npm run verify` now runs
-`db:migrate` and `db:verify` between the tests and the build, so the gate cannot pass against a
-schema the code was not written for.
+Delivered in four commits (`80a7688`, `38193af`, `294c571`, `0e9bf63`).
+
+The client was two files. Everything signed in was API-only. Phase 12 added the surfaces, and
+the ordering of the work was the argument: **the parts that carry rules came first**, not
+after the pages that use them.
+
+**The primitives (`80a7688`).** `TrustBadge`, `ProvenanceSplit`, `LimitationNote` and
+`Unmeasured` each encode a product rule:
+
+- a trust level is always spelled out in text, never a coloured dot. A dot is decoration; the
+  level is the information, and colour alone fails a colour-blind reader and a screen reader
+  both. An unrecognised level falls back to **unverified** — defaulting upward would be the
+  dangerous direction to fail in.
+- `ProvenanceSplit` labels every segment and states the proportion in words, including when
+  the answer is that nothing has been checked. A bar with one colour and the rest grey reads
+  as "the coloured part is the real one".
+- `Unmeasured` never renders as a numeral.
+- `LimitationNote` is a component rather than a string, so a caveat cannot be left off by
+  accident.
+
+**Where privacy becomes visible (`38193af`).** The public read model was built inline in the
+API route; the moment the page needed it there would have been two copies of "what may a
+stranger see", and the looser one is the one that ships. It now lives in `loadPublicProfile()`,
+called by both, with a test asserting neither file may rebuild it. The public profile **names
+the sections that are private** — a person whose experience is hidden should be able to tell
+that it is their own setting rather than conclude the site is broken.
+
+**Messages and notifications (`294c571`).** A removed message renders as a marker carrying
+its reason; silently dropping content leaves every participant deciding whether the system
+lost it or somebody was hidden from them. A closed thread offers no composer, and archive and
+close are separate buttons with copy saying which is which. The notification preferences are
+generated from the key registry, so a type cannot ship without the user being able to switch
+it off.
+
+**The profile editor (`0e9bf63`).** The checked/own-word split sits *above* the editor, because
+"add more claims" is not the most useful thing this platform can tell somebody. Every privacy
+control explains what it reveals, and `CONNECTIONS` says what it really does today — an
+unimplemented audience rendered as "everyone" is a privacy bug wearing a feature's clothes.
+Saving confirms "Still self-reported, like everything else here", because "Saved" alone lets
+somebody close the tab thinking their standing changed.
+
+**Two accessibility bugs the UI tests caught**, both invisible in a screenshot:
+
+- help text nested *inside* a `<label>` becomes part of the input's accessible name, so a
+  screen reader announced "A handle Letters, numbers and underscores" as the field name
+- `ProvenanceSplit` carried each label three times — the bar's `aria-label`, an `sr-only`
+  term, and the visible text — so every label was announced three times
+
+Both are the kind of defect that ships because nothing renders wrong.
+
+### 17.15 Where this leaves the platform
+
+Verified state: **780 tests passing** across 36 files (unit, integration, API and UI),
+typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check constraints, 208 indexes,
+771 columns, migrations `0000`–`0007`. `npm run verify` runs typecheck → lint → test →
+db:migrate → db:verify → build.
+
+What is built: the schema and its invariants, authentication and RBAC, profiles with
+section-level privacy, skills and projects, an append-only verification ledger, the AI layer
+with a deterministic offline provider, the 13-dimension potential engine, mentorship,
+opportunities and support, notifications, closed-circle messaging, moderation with reports, and
+documents that propose rather than assert.
+
+What is deliberately **not** built, and why:
+
+| Absent | Reason |
+| --- | --- |
+| A composite potential score | The engine refuses to produce one; search and dashboard refuse to smuggle one back in |
+| A ranking, leaderboard or percentile | A ranking surface is how "unverified means does-not-count" gets reintroduced quietly |
+| `verifiedOnly` search filter | Specified in the brief, refused in Phase 11 — it inverts the product's central claim |
+| PDF/DOCX text extraction | No parser in the dependency tree, and a fragile extractor proposes invented career history |
+| Hosted AI providers | Registered but throwing a typed error rather than returning a fake result |
+| `pg_trgm` fuzzy search | Extension unavailable in PGlite; the response says so rather than pretending |
+| "You were reported" notifications | The reported party's only useful response is to change behaviour |
+| Filtering moderation logs by reported user | A moderation list keyed by who has been reported is a dossier |
+
+The pattern across twelve phases: several times the specification asked for something and the
+implementation refused, with the reason recorded in the code where the next person will find it.

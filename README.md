@@ -13,7 +13,7 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–11 are complete, verified and committed. The table below is the honest state of the
+Phases 0–12 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
@@ -30,10 +30,10 @@ repository — nothing is claimed that is not built and tested.
 | 9 | Notifications, messaging, admin review | **Done** — 18-key registry, closed-circle threads, campaign review gate |
 | 10 | Remaining notifications, reports, documents, dashboard | **Done** — moderation intake, proposals-never-asserts, no headline number |
 | 11 | Schema gate, search, backup/restore | **Done** — gate can fail, privacy-filtered search, verified round-trip |
-| 12 | UI | Not started — every endpoint behind it exists and is tested |
+| 12 | UI | **Done** — landing, auth, dashboard, profile, search, messages, notifications |
 
 `npm run verify` (typecheck → lint → test → db:migrate → db:verify → build) is the gate that must
-pass before any phase is called done. **Currently: 726 tests passing, 0 lint errors, 0 type
+pass before any phase is called done. **Currently: 780 tests passing, 0 lint errors, 0 type
 errors, build green.**
 
 ---
@@ -130,6 +130,24 @@ Ten properties hold across all of it:
     verification tokens and rate-limit counters, each with a reason. Password hashes *are*
     included: without them the restored database has nobody who can sign in, and the file is
     written `0600` instead.
+
+---
+
+## What is deliberately not built
+
+Several of these were specified. Each refusal is recorded in the code where the next person
+will find it, not just here.
+
+| Absent | Why |
+| --- | --- |
+| A composite potential score | The engine refuses to produce one; search and the dashboard refuse to smuggle one back in |
+| A ranking, leaderboard or percentile | A ranking surface is how "unverified means does-not-count" gets reintroduced quietly |
+| `verifiedOnly` search filter | Specified in the brief, refused in Phase 11 — it inverts the product's central claim |
+| PDF/DOCX text extraction | No parser in the dependency tree, and a fragile extractor proposes invented career history |
+| Hosted AI providers | Registered, but throwing a typed error rather than returning a fake result |
+| `pg_trgm` fuzzy search | Unavailable in PGlite; the API says so in a `limits` array rather than pretending |
+| "You were reported" notifications | The reported party's only useful response is to change behaviour |
+| Filtering moderation logs by reported user | A moderation list keyed by who has been reported is a dossier |
 
 ---
 

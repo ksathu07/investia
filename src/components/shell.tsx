@@ -98,3 +98,40 @@ export function AppShell({ displayName, unread = 0, active, children }: AppShell
     </div>
   );
 }
+
+/**
+ * The shell for pages a stranger can see.
+ *
+ * Minimal on purpose: a public profile that carried the full signed-in nav would advertise
+ * the existence of Messages, Notifications and a moderation queue to somebody with no
+ * access to any of them.
+ */
+export function PublicShell({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="min-h-dvh">
+      <header className="border-b border-[var(--color-border-subtle)]">
+        <nav aria-label="Primary" className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+          <Link href="/" className="flex items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className="grid size-7 place-items-center rounded-md bg-[var(--color-accent)] text-xs font-bold text-[var(--color-surface-0)]"
+            >
+              IV
+            </span>
+            <span className="text-sm font-semibold tracking-[0.14em]">INVESTIO</span>
+          </Link>
+          <Link
+            href="/login"
+            className="rounded-md px-3 py-2 text-sm text-[var(--color-ink-secondary)] transition hover:text-[var(--color-ink-primary)]"
+          >
+            Sign in
+          </Link>
+        </nav>
+      </header>
+
+      <main id="main" className="mx-auto max-w-6xl px-6 py-10">
+        {children}
+      </main>
+    </div>
+  );
+}

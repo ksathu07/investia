@@ -5,6 +5,7 @@ import { getRequestContext } from '@/server/auth/session';
 import { getDb } from '@/server/db/client';
 import { getThread, listParticipants, listThreads } from '@/server/modules/messaging/service';
 import { MessageComposer } from '@/components/message-composer';
+import { ReportForm } from '@/components/report-form';
 import { AppShell } from '@/components/shell';
 
 export const metadata: Metadata = {
@@ -47,8 +48,16 @@ export default async function ThreadPage({ params, searchParams }: PageProps) {
 
   const [participants, threads] = await Promise.all([
     listParticipants(db, auth.userId, id),
-    listThreads(db, auth.userId, { limit: 30, offset: 0, includeArchived: false }).then((r) => r.rows),
+    listThreads(db, auth.userId, { limit: 30, offset: 0, includeArchived: false }).then(
+      (r) => r.rows,
+    ),
   ]);
+
+  // Only somebody else's messages are reportable; the service refuses a self-report, so
+  // offering one would be a form that cannot succeed.
+  const reportable = found.messages.filter(
+    (message) => message.senderId !== auth.userId && !message.isRemoved,
+  );
 
   return (
     <AppShell displayName={auth.displayName} active="messages">
@@ -143,6 +152,61 @@ export default async function ThreadPage({ params, searchParams }: PageProps) {
           ) : null}
 
           {found.thread.isClosed ? null : <MessageComposer threadId={id} />}
+
+          {/*
+            Reporting lives on the message, not on a directory of people. A UI with a
+            "report" button beside every user in a searchable list would be a harassment
+            tool that also enumerated the platform, and it would undo the closed-circle
+            privacy this thread module exists to provide.
+
+            Only the *other* participant's messages are offered, because the service refuses
+            a self-report and offering one here would be a form that cannot succeed. The
+            reportable set is also filtered out of the query by participation, so a message id
+            from a thread you are not in is simply not reportable.
+          */}
+          <details className="mt-8 border-t border-[var(--color-border-subtle)] pt-4">
+            <summary className="cursor-pointer text-sm text-[var(--color-ink-muted)]">
+              Report a message in this conversation
+            </summary>
+            <div className="mt-4">
+              {reportable.length === 0 ? (
+                <p className="text-sm text-[var(--color-ink-muted)]">
+                  Nothing from anybody else to report here yet.
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {reportable.map((message) => (
+                    <li
+                      key={message.id}
+                      className="rounded-md border border-[var(--color-border-subtle)] p-3"
+                    >
+                      <p className="text-xs text-[var(--color-ink-muted)]">
+                        Message from{' '}
+                        {new Date(message.createdAt).toLocaleString('en-GB', {
+                          day: '2-digit',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </p>
+                      <details className="mt-2">
+                        <summary className="cursor-pointer text-xs text-[var(--color-ink-muted)]">
+                          Report this message
+                        </summary>
+                        <div className="mt-3">
+                          <ReportForm
+                            targetType="MESSAGE"
+                            targetId={message.id}
+                            targetLabel="this message"
+                          />
+                        </div>
+                      </details>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </details>
 
           <div className="mt-6 flex gap-4 border-t border-[var(--color-border-subtle)] pt-4 text-xs">
             <form action={`/api/messages/${id}`} method="post">

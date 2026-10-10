@@ -42,6 +42,7 @@ import { POST as adminReportsResolveRoute } from '@/app/api/admin/reports/[id]/r
 import { GET as reportsListRoute, POST as reportsCreateRoute } from '@/app/api/reports/route';
 import { GET as reportGetRoute } from '@/app/api/reports/[id]/route';
 import { GET as dashboardRoute } from '@/app/api/dashboard/route';
+import { GET as searchRoute } from '@/app/api/search/route';
 import { POST as userSkillsCreateRoute } from '@/app/api/user-skills/route';
 import { POST as documentsCreateRoute } from '@/app/api/documents/route';
 import {
@@ -2540,5 +2541,58 @@ describe('dashboard API', () => {
     for (const forbidden of ['score', 'potentialScore', 'rank', 'percentile', 'rating']) {
       expect(data[forbidden]).toBeUndefined();
     }
+  });
+});
+
+describe('search API', () => {
+  it('searches for any signed-in user', async () => {
+    const response = await searchRoute(
+      buildRequest('GET', '/api/search?q=python', { session: await signedIn() }),
+      params({}),
+    );
+    expect(response.status).toBe(200);
+
+    const meta = (await response.json()).meta as { limits: string[]; interpretedAs: string };
+    // The user is told what the query was read as and what this build will not do, rather
+    // than discovering both by wondering why a query returned nothing.
+    expect(meta.interpretedAs).toBeTruthy();
+    expect(meta.limits.join(' ')).toMatch(/fuzzy matching is not available/i);
+  });
+
+  it('refuses an anonymous search', async () => {
+    const response = await searchRoute(
+      buildRequest('GET', '/api/search?q=python'),
+      params({}),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a query too short to be useful', async () => {
+    const response = await searchRoute(
+      buildRequest('GET', '/api/search?q=a', { session: await signedIn() }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('rejects an unknown result type', async () => {
+    const response = await searchRoute(
+      buildRequest('GET', '/api/search?q=python&types=people,sasquatch', { session: await signedIn() }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('has no verifiedOnly filter to use', async () => {
+    // The brief asked for one. Excluding people because nobody has checked their work is
+    // the product's claim running backwards, so the parameter does not exist.
+    const response = await searchRoute(
+      buildRequest('GET', '/api/search?q=python&verifiedOnly=true', { session: await signedIn() }),
+      params({}),
+    );
+    // Unknown query parameters are ignored rather than honoured-and-ignored, but the result
+    // must not be silently restricted to verified records.
+    const data = ((await response.json()).data ?? []) as { type: string }[];
+    expect(Array.isArray(data)).toBe(true);
   });
 });

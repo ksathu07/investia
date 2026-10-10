@@ -41,6 +41,8 @@ import { GET as adminReportsListRoute } from '@/app/api/admin/reports/route';
 import { POST as adminReportsResolveRoute } from '@/app/api/admin/reports/[id]/resolve/route';
 import { GET as reportsListRoute, POST as reportsCreateRoute } from '@/app/api/reports/route';
 import { GET as reportGetRoute } from '@/app/api/reports/[id]/route';
+import { GET as dashboardRoute } from '@/app/api/dashboard/route';
+import { POST as userSkillsCreateRoute } from '@/app/api/user-skills/route';
 import { POST as documentsCreateRoute } from '@/app/api/documents/route';
 import {
   DELETE as documentDeleteRoute,
@@ -2490,5 +2492,53 @@ it('rejects an apply body with anything beyond accepted and rejected', async () 
       params({ id }),
     );
     expect(deleted.status).toBe(204);
+  });
+});
+
+describe('dashboard API', () => {
+  const addUserSkillTo = async (session: TestSession, slug: string): Promise<void> => {
+    const response = await userSkillsCreateRoute(
+      buildRequest('POST', '/api/user-skills', { session, body: { skillSlug: slug } }),
+      params({}),
+    );
+    expect(response.status).toBe(201);
+  };
+
+  it('returns the caller own overview and nothing about anybody else', async () => {
+    const [a, b] = [await signedIn(), await signedIn()];
+    await addUserSkillTo(a, 'python');
+    await addUserSkillTo(a, 'docker');
+
+    const forA = await dashboardRoute(
+      buildRequest('GET', '/api/dashboard', { session: a }),
+      params({}),
+    );
+    expect(forA.status).toBe(200);
+
+    const forB = await dashboardRoute(
+      buildRequest('GET', '/api/dashboard', { session: b }),
+      params({}),
+    );
+    const bodyB = (await forB.json()).data as { skills: { total: number } };
+    // No :userId parameter exists, so one person's dashboard cannot be pointed at another.
+    expect(bodyB.skills.total).toBe(0);
+  });
+
+  it('refuses an anonymous request', async () => {
+    const response = await dashboardRoute(buildRequest('GET', '/api/dashboard'), params({}));
+    expect(response.status).toBe(401);
+  });
+
+  it('has no headline number in the payload', async () => {
+    const session = await signedIn();
+    await addUserSkillTo(session, 'python');
+
+    const data = (await (
+      await dashboardRoute(buildRequest('GET', '/api/dashboard', { session }), params({}))
+    ).json()).data as Record<string, unknown>;
+
+    for (const forbidden of ['score', 'potentialScore', 'rank', 'percentile', 'rating']) {
+      expect(data[forbidden]).toBeUndefined();
+    }
   });
 });

@@ -68,6 +68,8 @@ export const AUDIT_ACTIONS = {
   SUPPORT_DISPUTE_RESOLVED: 'support.dispute.resolved',
   // documents
   DOCUMENT_UPLOADED: 'document.uploaded',
+  DOCUMENT_DELETED: 'document.deleted',
+  DOCUMENT_EXTRACTED: 'document.extracted',
   DOCUMENT_EXTRACTION_APPLIED: 'document.extraction.applied',
   // admin
   USER_SUSPENDED: 'admin.user.suspended',

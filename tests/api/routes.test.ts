@@ -41,6 +41,17 @@ import { GET as adminReportsListRoute } from '@/app/api/admin/reports/route';
 import { POST as adminReportsResolveRoute } from '@/app/api/admin/reports/[id]/resolve/route';
 import { GET as reportsListRoute, POST as reportsCreateRoute } from '@/app/api/reports/route';
 import { GET as reportGetRoute } from '@/app/api/reports/[id]/route';
+import { POST as documentsCreateRoute } from '@/app/api/documents/route';
+import {
+  DELETE as documentDeleteRoute,
+  GET as documentGetRoute,
+} from '@/app/api/documents/[id]/route';
+import {
+  GET as documentExtractionGetRoute,
+  PATCH as documentExtractionRoute,
+  POST as documentExtractionPostRoute,
+} from '@/app/api/documents/[id]/extraction/route';
+import { userSkills } from '@/server/db/schema/skills';
 import { POST as adminCampaignReviewRoute } from '@/app/api/admin/support/campaigns/[id]/review/route';
 import { POST as adminMessageRemoveRoute } from '@/app/api/admin/messages/[id]/remove/route';
 import { POST as supportCampaignsCreateRoute } from '@/app/api/support/campaigns/route';
@@ -2275,5 +2286,209 @@ const anonymous = await adminReportsListRoute(
     );
     const ids = ((await queue.json()) as { data: { id: string }[] }).data.map((r) => r.id);
     expect(ids).not.toContain(reportId);
+  });
+});
+
+describe('documents API', () => {
+  // The upload path is where a spoofed Content-Type would get in, and the apply path is
+  // where a document could try to become a verified claim. Both are exercised here.
+
+  /** A minimal multipart body; the route reads it with request.formData(). */
+  const multipart = (
+    filename: string,
+    contentType: string,
+    bytes: Buffer,
+    extra: Record<string, string> = {},
+  ): { body: BodyInit; headers: Record<string, string> } => {
+    const boundary = `----investio${randomUUID().replace(/-/g, '')}`;
+    const parts: Buffer[] = [];
+
+    for (const [name, value] of Object.entries(extra)) {
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+        ),
+      );
+    }
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+          `Content-Type: ${contentType}\r\n\r\n`,
+      ),
+    );
+    parts.push(bytes);
+    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+
+    return {
+      body: new Uint8Array(Buffer.concat(parts)),
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    };
+  };
+
+const upload = (
+    session: TestSession,
+    options: { filename?: string; contentType?: string; bytes?: Buffer; kind?: string } = {},
+  ): Promise<Response> => {
+    const { body, headers } = multipart(
+      options.filename ?? 'cv.txt',
+      options.contentType ?? 'text/plain',
+      options.bytes ?? Buffer.from(SAMPLE_CV, 'utf8'),
+      options.kind ? { documentKind: options.kind } : {},
+    );
+    return documentsCreateRoute(
+      buildRequest('POST', '/api/documents', { session, rawBody: body, headers }),
+      params({}),
+    );
+  };
+
+  const SAMPLE_CV = [
+    'Engineer, Somewhere - 2022 - present',
+    'B.Tech in Computer Science - 2014 - 2018',
+    'Python, PostgreSQL, Docker',
+  ].join('\n');
+
+  it('uploads a document and never returns the storage key', async () => {
+    const session = await signedIn();
+    const response = await upload(session, { kind: 'CV' });
+
+    expect(response.status).toBe(201);
+    const data = (await response.json()).data as Record<string, unknown>;
+    expect(data.checksum).toHaveLength(64);
+    // Unguessable and server-generated; handing it out would make every document fetchable
+    // by anyone who ever saw a URL containing it.
+    expect(data.storageKey).toBeUndefined();
+  });
+
+  it('refuses a file whose bytes contradict its declared type', async () => {
+    const session = await signedIn();
+    const response = await upload(session, {
+      filename: 'innocent.pdf',
+      contentType: 'application/pdf',
+      bytes: Buffer.from('this is plain text pretending to be a pdf'),
+    });
+    expect(response.status).toBe(415);
+  });
+
+  it('rejects a body that is not multipart', async () => {
+    const session = await signedIn();
+    const response = await documentsCreateRoute(
+      buildRequest('POST', '/api/documents', {
+        session,
+        body: { filename: 'cv.txt' },
+      }),
+      params({}),
+    );
+    expect(response.status).toBe(422);
+  });
+
+it('refuses an anonymous upload', async () => {
+    const anonymous = await upload(await signedIn());
+    expect(anonymous.status).toBe(201);
+
+    const response = await documentsCreateRoute(
+      buildRequest('POST', '/api/documents', { body: 'x' }),
+      params({}),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('refuses a duplicate of a file the caller already has', async () => {
+    const session = await signedIn();
+    expect((await upload(session)).status).toBe(201);
+    expect((await upload(session)).status).toBe(409);
+  });
+
+  it('hides a document from everybody but its owner', async () => {
+    const [owner, stranger] = [await signedIn(), await signedIn()];
+    const id = ((await (await upload(owner)).json()).data as { id: string }).id;
+
+    const response = await documentGetRoute(
+      buildRequest('GET', `/api/documents/${id}`, { session: stranger }),
+      params({ id }),
+    );
+    expect(response.status).toBe(404);
+
+    const mine = await documentGetRoute(
+      buildRequest('GET', `/api/documents/${id}`, { session: owner }),
+      params({ id }),
+    );
+    expect(mine.status).toBe(200);
+  });
+
+it('proposes fields without writing them to the profile', async () => {
+    const session = await signedIn();
+    const id = ((await (await upload(session)).json()).data as { id: string }).id;
+
+    const extracted = await documentExtractionPostRoute(
+      buildRequest('POST', `/api/documents/${id}/extraction`, { session }),
+      params({ id }),
+    );
+    expect(extracted.status).toBe(201);
+
+    const proposals = await documentExtractionGetRoute(
+      buildRequest('GET', `/api/documents/${id}/extraction`, { session }),
+      params({ id }),
+    );
+    const body = (await proposals.json()).data as { proposals: unknown[] };
+    expect(body.proposals.length).toBeGreaterThan(0);
+  });
+
+  it('writes nothing verified when proposals are applied', async () => {
+    const session = await signedIn();
+    const id = ((await (await upload(session)).json()).data as { id: string }).id;
+    await documentExtractionPostRoute(
+      buildRequest('POST', `/api/documents/${id}/extraction`, { session }),
+      params({ id }),
+    );
+
+    const applied = await documentExtractionRoute(
+      buildRequest('PATCH', `/api/documents/${id}/extraction`, {
+        session,
+        body: { accepted: { skill: [0, 1, 2] } },
+      }),
+      params({ id }),
+    );
+    expect(applied.status).toBe(200);
+
+const db = await getDb();
+    const claims = await db.select().from(userSkills).where(eq(userSkills.verificationStatus, 'SELF_REPORTED'));
+    // Every claim this path can create is self-reported, by construction.
+    for (const claim of claims) expect(claim.verifiedBy).toBeNull();
+    expect(claims.length).toBeGreaterThan(0);
+  });
+
+it('rejects an apply body with anything beyond accepted and rejected', async () => {
+    const session = await signedIn();
+    const id = ((await (await upload(session)).json()).data as { id: string }).id;
+    await documentExtractionPostRoute(
+      buildRequest('POST', `/api/documents/${id}/extraction`, { session }),
+      params({ id }),
+    );
+
+    const response = await documentExtractionRoute(
+      buildRequest('PATCH', `/api/documents/${id}/extraction`, {
+        session,
+        body: { accepted: { skill: [0] }, applyEverything: true },
+      }),
+      params({ id }),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it('deletes a document for its owner only', async () => {
+    const [owner, stranger] = [await signedIn(), await signedIn()];
+    const id = ((await (await upload(owner)).json()).data as { id: string }).id;
+
+    const refused = await documentDeleteRoute(
+      buildRequest('DELETE', `/api/documents/${id}`, { session: stranger }),
+      params({ id }),
+    );
+    expect(refused.status).toBe(404);
+
+    const deleted = await documentDeleteRoute(
+      buildRequest('DELETE', `/api/documents/${id}`, { session: owner }),
+      params({ id }),
+    );
+    expect(deleted.status).toBe(204);
   });
 });

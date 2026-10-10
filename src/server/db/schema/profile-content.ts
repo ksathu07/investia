@@ -46,7 +46,16 @@ export const education = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
-    institution: varchar('institution', { length: 200 }).notNull(),
+    /**
+     * Nullable on purpose.
+     *
+     * It was `notNull()`, which turned out to force a bad choice on the document pipeline:
+     * a CV line like "B.Tech in Computer Science, 2019 - 2023" names a degree and dates but
+     * no institution, so an accepted proposal could only be stored by inventing a school or
+     * by discarding the proposal. Both are worse than an empty field the user fills in, and
+     * the second one silently loses real data.
+     */
+    institution: varchar('institution', { length: 200 }),
     degree: varchar('degree', { length: 120 }),
     fieldOfStudy: varchar('field_of_study', { length: 160 }),
     startDate: date('start_date'),
@@ -87,7 +96,9 @@ export const experiences = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
-    organizationName: varchar('organization_name', { length: 200 }).notNull(),
+    /** Nullable for the same reason as `education.institution`: a CV line can name a role
+     *  and dates without naming who employed you, and guessing is worse than leaving it. */
+    organizationName: varchar('organization_name', { length: 200 }),
     title: varchar('title', { length: 160 }).notNull(),
     experienceType: experienceTypeEnum('experience_type').notNull().default('WORK'),
     location: varchar('location', { length: 160 }),

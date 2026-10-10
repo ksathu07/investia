@@ -73,6 +73,14 @@ export type RouteHandler = (
 export interface RequestOptions {
   session?: TestSession;
   body?: unknown;
+  /**
+   * A body sent verbatim instead of JSON-encoded.
+   *
+   * Needed for `multipart/form-data`, where the bytes are the request. Passing such a body
+   * as `body` would have it run through `JSON.stringify`, which turns a `Uint8Array` into
+   * `{"0":37,...}` — a test that appears to upload a file and silently uploads an object.
+   */
+  rawBody?: BodyInit;
   /** Set false to omit the CSRF header (used by negative tests). */
   csrf?: boolean;
   origin?: string;
@@ -88,6 +96,9 @@ export function buildRequest(
     origin: options.origin ?? ORIGIN,
     ...(options.headers ?? {}),
   };
+  if (options.rawBody !== undefined && headers['content-type'] === undefined) {
+    headers['content-type'] = 'application/octet-stream';
+  }
   if (options.body !== undefined && headers['content-type'] === undefined) {
     headers['content-type'] = 'application/json';
   }
@@ -108,7 +119,7 @@ export function buildRequest(
   return new Request(`${ORIGIN}${path}`, {
     method,
     headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    body: options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
   });
 }
 

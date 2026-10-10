@@ -55,7 +55,9 @@ export interface TwinSkillFact {
 
 export interface TwinEducationFact {
   id: string;
-  institution: string;
+  /** Null since `education.institution` became nullable: a CV line can name a degree
+   *  without naming a school, and the twin must be able to carry that honestly. */
+  institution: string | null;
   degree: string | null;
   fieldOfStudy: string | null;
   verificationStatus: string;
@@ -63,7 +65,8 @@ export interface TwinEducationFact {
 
 export interface TwinExperienceFact {
   id: string;
-  organizationName: string;
+  /** Nullable for the same reason as `TwinEducationFact.institution`. */
+  organizationName: string | null;
   title: string;
   verificationStatus: string;
 }

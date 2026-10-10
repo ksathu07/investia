@@ -18,6 +18,8 @@ export type NavKey =
   | 'profile'
   | 'work'
   | 'evidence'
+  | 'review'
+  | 'support'
   | 'messages'
   | 'opportunities'
   | 'notifications';
@@ -33,6 +35,8 @@ const NAV: NavItem[] = [
   { key: 'profile', href: '/profiles/me', label: 'Profile' },
   { key: 'work', href: '/work', label: 'Work' },
   { key: 'evidence', href: '/evidence', label: 'Evidence' },
+  { key: 'review', href: '/review', label: 'Review' },
+  { key: 'support', href: '/support', label: 'Support' },
   { key: 'messages', href: '/messages', label: 'Messages' },
   { key: 'opportunities', href: '/search', label: 'Find work' },
   { key: 'notifications', href: '/notifications', label: 'Notifications' },

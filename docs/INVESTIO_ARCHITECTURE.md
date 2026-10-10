@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–10 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–11 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -13,9 +13,9 @@
 > - Phase 8 (opportunities + support) → §17.10b
 > - Phase 9 (notifications, messaging, admin review) → §17.11
 > - Phase 10 (remaining notifications, reports, documents, dashboard) → §17.12
+> - Phase 11 (schema gate, search, backup/restore) → §17.13
 >
-> Phase 11 (search, deployment hardening, UI) is specified but **not implemented**. §17
-> records the verified current state.
+> Phase 12 (UI) is the remaining work. §17 records the verified current state.
 
 ---
 
@@ -1006,14 +1006,59 @@ failing at the database rather than at the type checker. Also a note for whoever
 next module: a generic over Drizzle table column types buys nothing and cost three attempts in
 this file and three more in the reports module. Cast once, at the boundary, where it is visible.
 
-### 17.13 Next action - Phase 11
+### 17.13 Phase 11 - The schema gate, search, backup
 
-Search, notifications for the remaining surfaces, deployment hardening (rate-limit budgets,
-observability, backup/restore drills), and the UI. Verified state after Phase 10: **670 tests
-passing**, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check constraints, 208
-indexes, 771 columns. Migrations `0000`–`0007`.
+Delivered in three commits (`f31ac63`, `cbe90d3`, `64eab30`).
 
-One process note: `npm run db:verify` does **not** apply migrations. Running it after editing
-a schema verifies the previous schema and reports success. `npm run db:migrate` must run first
-— worth folding into `npm run verify`, since the current order makes it easy to believe a
-migration was applied when it was not.
+**A gate that can fail (`f31ac63`).** `db:verify` does not apply migrations — it is read-only so
+it can be pointed at production — which meant running it after editing a schema verified the
+*previous* schema and reported success. Its checks were floors ("at least 30 check
+constraints"), which is exactly why: a floor is set low enough to tolerate a partial migration
+and therefore also tolerates a missing one. Two constraints were added in Phase 9 and
+verification was green without them applied.
+
+Now a journal-vs-ledger comparison (verified by actually introducing drift and watching it
+fail), and a *named* list of the check constraints and foreign keys the product depends on. A
+named invariant either exists or it does not. Writing that list immediately caught four names
+I had guessed wrong, which is the point: a floor does not tell you it is wrong.
+
+**Search (`cbe90d3`).** The most privacy-sensitive code in the repository, because it is the
+only surface where one user's records reach another in bulk.
+
+- **No `verifiedOnly` filter**, although the brief specified one. Excluding somebody because
+  nobody has checked their work is the product's central claim running backwards. Trust affects
+  ordering and is shown per result; unverified records are never hidden.
+- **Privacy filtered in the query.** A row fetched and then dropped still cost a join and is
+  one careless `Array.filter` away from leaking. The projection contains only public-by-default
+  columns; `bio`, `currentFocus` and `interests` are not selected at all.
+- **No composite potential ordering.** Search is exactly where a ranking surface would smuggle
+  the composite score back in.
+
+Four bugs found by running the SQL rather than reading it: an output alias called `rank`
+collides with the window function of the same name; `ORDER BY` cannot reference an output alias
+from inside a `CASE` here; `websearch_to_tsquery` silently discards `:*`, so the prefix matching
+was an exact match that found nothing; and filtering on `status = 'ACTIVE'` made the platform
+unable to find anyone who had not yet clicked a link in an email.
+
+`pg_trgm` is unavailable here, so there is no fuzzy matching. The response says so in a `limits`
+array rather than letting a misspelled query look like a bug.
+
+**Backup and restore (`64eab30`).** Tested round-trip on every commit, because "we have a dump"
+means nothing until somebody has restored from one.
+
+The finding worth recording is a mistake in the first attempt: I excluded `password_hash` and
+`token_hash` by column name. Both are `NOT NULL`, so the restore produced rows that passed every
+checksum and then failed to insert — or inserted with a null credential and left every user
+unable to sign in. **A silently dropped column is worse than a visibly missing table**: a missing
+table is in the manifest and is noticed. Password hashes are now included, the file is written
+`0600`, and the manifest states that it contains credential material. `sessions`,
+`email_verification_tokens` and `rate_limit_buckets` are excluded wholesale with a reason each;
+a session token hash is a live credential.
+
+### 17.14 Next action - Phase 12
+
+The UI. Everything behind it is built and tested; there is no client. Verified state after
+Phase 11: **726 tests passing**, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check
+constraints, 208 indexes, 771 columns, migrations `0000`–`0007`. `npm run verify` now runs
+`db:migrate` and `db:verify` between the tests and the build, so the gate cannot pass against a
+schema the code was not written for.

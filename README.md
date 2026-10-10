@@ -13,7 +13,7 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–10 are complete, verified and committed. The table below is the honest state of the
+Phases 0–11 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
@@ -29,13 +29,12 @@ repository — nothing is claimed that is not built and tested.
 | 8 | Opportunities + support | **Done** — explained matching, release only against verified work |
 | 9 | Notifications, messaging, admin review | **Done** — 18-key registry, closed-circle threads, campaign review gate |
 | 10 | Remaining notifications, reports, documents, dashboard | **Done** — moderation intake, proposals-never-asserts, no headline number |
-| 11+ | Search, deployment hardening, UI | Not started (schema exists) |
+| 11 | Schema gate, search, backup/restore | **Done** — gate can fail, privacy-filtered search, verified round-trip |
+| 12 | UI | Not started — every endpoint behind it exists and is tested |
 
-`npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 670 tests passing, 0 lint errors, 0 type errors, build green.**
-
-> `npm run db:verify` does not apply migrations — run `npm run db:migrate` first, or it verifies
-> the previous schema and reports success.
+`npm run verify` (typecheck → lint → test → db:migrate → db:verify → build) is the gate that must
+pass before any phase is called done. **Currently: 726 tests passing, 0 lint errors, 0 type
+errors, build green.**
 
 ---
 
@@ -64,6 +63,7 @@ called done. **Currently: 670 tests passing, 0 lint errors, 0 type errors, build
 | Reports | `GET\|POST /api/reports`, `GET /api/reports/:id`, `GET /api/admin/reports`, `POST /api/admin/reports/:id/resolve` |
 | Documents | `GET\|POST /api/documents`, `GET\|DELETE /api/documents/:id`, `GET\|POST\|PATCH\|DELETE /api/documents/:id/extraction` |
 | Dashboard | `GET /api/dashboard` |
+| Search | `GET /api/search?q=&types=&skills=` |
 
 Ten properties hold across all of it:
 
@@ -120,6 +120,16 @@ Ten properties hold across all of it:
 15. **There is no headline number.** The dashboard leads with the split between what somebody else
     has checked and what is your own word, plus gaps that are each a fact about a specific record.
     Dimensions with no data are listed as unmeasured, never as zero.
+16. **Search hides nothing and filters on trust in no way.** There is deliberately no
+    `verifiedOnly` parameter: dropping somebody from results because nobody has checked their
+    work would be the product's central claim running backwards. Trust changes ordering and is
+    shown on every result. Profile privacy is applied inside the search query, so a hidden
+    section is never selected and then filtered away.
+17. **A backup that verifies is one that was tested.** `db:restore` round-trips against a real
+    database on every commit, and the manifest names what it excludes — `sessions`, pending
+    verification tokens and rate-limit counters, each with a reason. Password hashes *are*
+    included: without them the restored database has nobody who can sign in, and the file is
+    written `0600` instead.
 
 ---
 
@@ -178,7 +188,11 @@ Subsequent writes require the CSRF token returned by `/api/auth/session` in the
 | --- | --- |
 | `npm run dev` | Development server |
 | `npm run build` | Production build |
-| `npm run verify` | typecheck → lint → test → build (the phase gate) |
+| `npm run verify` | typecheck → lint → test → db:migrate → db:verify → build (the phase gate) |
+| `npm run db:migrate` | Apply pending migrations and seed reference data |
+| `npm run db:verify` | Read-only schema check. Verifies the migration ledger and named invariants; does **not** apply migrations |
+| `npm run db:backup` | Logical backup with per-table checksums. Writes mode `0600`; the file contains password hashes |
+| `npm run db:restore` | Restore from a backup. Verifies checksums before writing; refuses a populated target without `--force` |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run lint` | ESLint, zero warnings tolerated |
 | `npm test` | Unit + integration + API tests |

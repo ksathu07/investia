@@ -13,7 +13,14 @@ import Link from 'next/link';
  *    refuses it.
  */
 
-export type NavKey = 'dashboard' | 'profile' | 'messages' | 'opportunities' | 'notifications';
+export type NavKey =
+  | 'dashboard'
+  | 'profile'
+  | 'work'
+  | 'evidence'
+  | 'messages'
+  | 'opportunities'
+  | 'notifications';
 
 interface NavItem {
   key: NavKey;
@@ -24,8 +31,10 @@ interface NavItem {
 const NAV: NavItem[] = [
   { key: 'dashboard', href: '/dashboard', label: 'Dashboard' },
   { key: 'profile', href: '/profiles/me', label: 'Profile' },
+  { key: 'work', href: '/work', label: 'Work' },
+  { key: 'evidence', href: '/evidence', label: 'Evidence' },
   { key: 'messages', href: '/messages', label: 'Messages' },
-  { key: 'opportunities', href: '/opportunities', label: 'Opportunities' },
+  { key: 'opportunities', href: '/search', label: 'Find work' },
   { key: 'notifications', href: '/notifications', label: 'Notifications' },
 ];
 

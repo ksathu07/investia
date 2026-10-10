@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–12 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–13 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -15,8 +15,9 @@
 > - Phase 10 (remaining notifications, reports, documents, dashboard) → §17.12
 > - Phase 11 (schema gate, search, backup/restore) → §17.13
 > - Phase 12 (UI) → §17.14
+> - Phase 13 (evidence, reports, work, skills) → §17.15
 >
-> §17.15 records what is deliberately **not** built, and why.
+> §17.16 records what is deliberately **not** built, and why.
 
 ---
 
@@ -1108,31 +1109,55 @@ somebody close the tab thinking their standing changed.
 
 Both are the kind of defect that ships because nothing renders wrong.
 
-### 17.15 Where this leaves the platform
+### 17.15 Phase 13 - The screens the product cannot work without
 
-Verified state: **780 tests passing** across 36 files (unit, integration, API and UI),
+Delivered in two commits (`bf26b15`, `bd174e9`).
+
+Twelve phases had produced the entire argument as an API and almost none of it as an
+interface. These are the screens that were missing rather than merely unbuilt.
+
+**Evidence (`bf26b15`).** The form mirrors the API schema exactly, so it has no strength slider
+and no status picker — the request body has no field for either, and a claimant who could
+set the level of their own evidence would make the verification layer decorative. Tests assert
+both controls are absent, so "just let people estimate it" cannot be added quietly. Attaching
+and asking are kept apart in the copy: a record exists before anybody has looked at it.
+
+**Reports (`bf26b15`).** The three promises are on the form itself — the reported person is not
+told, the reporter will be told the outcome including a dismissal, and you cannot report
+yourself — because they are the contract of the moderation system and the first copy somebody
+tidying up would drop. Reporting lives on the message inside the thread, not on a searchable
+list of users: a UI with a report button beside every person is a harassment tool that also
+enumerates the platform. Only the *other* participant's messages are offered, because the
+service refuses a self-report and offering one would be a form that cannot succeed.
+
+**Work and skills (`bd174e9`).** Progress, delivery health and profile completeness are
+rendered and cannot be typed. A test greps both the write schemas and the page for those
+names, because a derived number stops being derived the moment a client can send it — and
+that can happen in the schema *or* in the form.
+
+**Two findings worth recording:**
+
+- **A form reported failure for work it had done.** `event.currentTarget` is null after the
+  first `await` in an async handler, so resetting the evidence form after a successful POST
+  threw — and inside a `try`/`catch` that surfaced as "could not reach the server". Caught by
+  a test that now asserts both the success message and the cleared form.
+- **Help text nested inside a `<label>`, three times.** The help sentence becomes part of the
+  field's accessible name, so a screen reader announces "Skill An existing skill, or a new one
+  you are proposing" as the label. It happened in the auth form, the report form and the skill
+  form before it was pinned by tests. The pattern keeps recurring because nothing enforces
+  it; a lint rule would be the actual fix.
+
+### 17.16 Where this leaves the platform
+
+Verified state: **800 tests passing** across 38 files (unit, integration, API and UI),
 typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check constraints, 208 indexes,
 771 columns, migrations `0000`–`0007`. `npm run verify` runs typecheck → lint → test →
 db:migrate → db:verify → build.
 
-What is built: the schema and its invariants, authentication and RBAC, profiles with
-section-level privacy, skills and projects, an append-only verification ledger, the AI layer
-with a deterministic offline provider, the 13-dimension potential engine, mentorship,
-opportunities and support, notifications, closed-circle messaging, moderation with reports, and
-documents that propose rather than assert.
+Screens now available: landing, sign in, register, dashboard, your profile (with per-section
+privacy), your work and skills, evidence, public profile, search, messages, notifications and
+reports.
 
-What is deliberately **not** built, and why:
-
-| Absent | Reason |
-| --- | --- |
-| A composite potential score | The engine refuses to produce one; search and dashboard refuse to smuggle one back in |
-| A ranking, leaderboard or percentile | A ranking surface is how "unverified means does-not-count" gets reintroduced quietly |
-| `verifiedOnly` search filter | Specified in the brief, refused in Phase 11 — it inverts the product's central claim |
-| PDF/DOCX text extraction | No parser in the dependency tree, and a fragile extractor proposes invented career history |
-| Hosted AI providers | Registered but throwing a typed error rather than returning a fake result |
-| `pg_trgm` fuzzy search | Extension unavailable in PGlite; the response says so rather than pretending |
-| "You were reported" notifications | The reported party's only useful response is to change behaviour |
-| Filtering moderation logs by reported user | A moderation list keyed by who has been reported is a dossier |
-
-The pattern across twelve phases: several times the specification asked for something and the
-implementation refused, with the reason recorded in the code where the next person will find it.
+Endpoints without a screen — mentorship requests, opportunities, support campaigns, the
+reviewer queue and the admin surfaces. Each is built and tested behind the API; what remains
+is forms, and the interesting decisions in most of them are already made server-side.

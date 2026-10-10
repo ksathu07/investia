@@ -13,7 +13,7 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–12 are complete, verified and committed. The table below is the honest state of the
+Phases 0–13 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
@@ -31,9 +31,13 @@ repository — nothing is claimed that is not built and tested.
 | 10 | Remaining notifications, reports, documents, dashboard | **Done** — moderation intake, proposals-never-asserts, no headline number |
 | 11 | Schema gate, search, backup/restore | **Done** — gate can fail, privacy-filtered search, verified round-trip |
 | 12 | UI | **Done** — landing, auth, dashboard, profile, search, messages, notifications |
+| 13 | Evidence, reports, work, skills | **Done** — no self-assessed trust anywhere in a form |
+
+Screens: `/`, `/login`, `/register`, `/dashboard`, `/profiles/me`, `/work`, `/evidence`,
+`/u/:handle`, `/search`, `/messages`, `/notifications`, `/reports`.
 
 `npm run verify` (typecheck → lint → test → db:migrate → db:verify → build) is the gate that must
-pass before any phase is called done. **Currently: 780 tests passing, 0 lint errors, 0 type
+pass before any phase is called done. **Currently: 800 tests passing, 0 lint errors, 0 type
 errors, build green.**
 
 ---
@@ -130,6 +134,15 @@ Ten properties hold across all of it:
     verification tokens and rate-limit counters, each with a reason. Password hashes *are*
     included: without them the restored database has nobody who can sign in, and the file is
     written `0600` instead.
+18. **There is nowhere to type a derived number.** Milestone progress, delivery health,
+    profile completeness and evidence strength are computed from the rows underneath them, and
+    the write schemas have no field for any of them. Neither do the forms — there is no
+    strength slider and no status picker on the evidence screen, and a test greps both layers
+    for those names. A derived number stops being derived the moment a client can send it.
+19. **Reporting is invisible to the reported party, and the promise is on the form.** The three
+    things a reporter is entitled to know — that the other person will not be told, that they
+    will be told the outcome including a dismissal, and that they cannot report themselves —
+    are written on the form rather than behind a policy link.
 
 ---
 

@@ -1,6 +1,6 @@
 # INVESTIO — Architecture Assessment & Blueprint
 
-> **Status: PHASE 0–9 complete and verified.** Document written *before* any code, then updated
+> **Status: PHASE 0–10 complete and verified.** Document written *before* any code, then updated
 > with the as-built result.
 > - Phase 0 (audit) → §1
 > - Phase 1 (architecture + database) → §5, §17.1
@@ -12,9 +12,10 @@
 > - Phase 7 (mentorship) → §17.10a
 > - Phase 8 (opportunities + support) → §17.10b
 > - Phase 9 (notifications, messaging, admin review) → §17.11
+> - Phase 10 (remaining notifications, reports, documents, dashboard) → §17.12
 >
-> Phase 10 (documents, dashboards, remaining notifications) is specified but **not
-> implemented**. §17 records the verified current state.
+> Phase 11 (search, deployment hardening, UI) is specified but **not implemented**. §17
+> records the verified current state.
 
 ---
 
@@ -952,10 +953,67 @@ platform.
 import away from being bypassed, and both bugs were reachable through code that *looked*
 guarded.
 
-### 17.12 Next action - Phase 10
+### 17.12 Phase 10 - Notifications wired, reports, documents, dashboard
 
-Documents, dashboards, notifications for the remaining events (support, opportunities, search),
-and the `reports` surface that moderation presupposes. Migration `0006_admin_review_invariants`
-adds `reviewed_by`, `reviewed_at` and the two campaign constraints. Verified state after Phase
-9: 587 tests passing, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check
-constraints, 208 indexes, 771 columns.
+Delivered in four commits (`3eaf54c`, `8f0f3e7`, `bb336a2`, `52746a7`).
+
+**Notifications wired (`3eaf54c`).** Phase 9 declared eighteen keys and wired six. The
+unwired ones were the events a person gave the platform money for, which is a strange gap to
+leave. Support now notifies on contribution (the campaign owner only), milestone verification,
+milestone release (every supporter whose money moved, by name), and dispute (the other party).
+Opportunity publishing fans out to matching candidates — the only fan-out in the product, so
+where the noise threshold actually lives: candidates narrowed to people claiming a required
+skill, a floor of 25/100 justified against the matcher's own arithmetic, and the score plus
+its reasons carried in the notification.
+
+*Found by its own test:* the threshold was first written as `0.4` against a score the matcher
+returns on a 0–100 scale, so it was below every possible score and every candidate who
+claimed one skill would have been notified — precisely the spam it exists to prevent. The
+notification body had the same mistake twice over and printed "1400%".
+
+**Reports (`8f0f3e7`).** `reports` and `moderation_actions` existed in the schema from Phase 1
+with no code touching either, so Phase 9's ability to remove a message could only ever fire
+if somebody already knew which message to remove. Four rules: you cannot report yourself, a
+message is only reportable by someone in its thread (otherwise the table is an existence
+oracle), **the reported party is never told**, and the reporter is told the outcome *including*
+a dismissal. There is deliberately no `report.received` key, and a test asserts its
+non-existence. Also deliberately absent: any filter by reported user — a moderation list keyed
+by who has been reported is a dossier.
+
+**Documents (`bb336a2`).** `documents` and `document_extractions` likewise had no code. A
+document is useful for two different things and the module keeps them apart: being evidence a
+human examines (works for every format) and becoming profile fields (where it can go wrong).
+Parsing produces *proposals*; `applyExtraction` writes only `SELF_REPORTED` rows and takes
+*indices* rather than values, so what lands is exactly what the user was shown. PDF and DOCX
+are refused with a reason rather than parsed badly — a CV that parsed into fragments would
+propose invented education history, and a user accepting it would put false claims on their own
+profile.
+
+*Two schema columns were wrong.* `education.institution` and `experiences.organization_name`
+were `NOT NULL`, and a CV line naming a degree and dates does not name a school. The
+constraint forced a choice between inventing a school and discarding the proposal. Nullable
+now (migration `0007`).
+
+**Dashboard (`52746a7`).** Counts and gaps, and **no headline number** — the centre is the
+verified / self-reported split, gaps are facts about specific records ordered by what they are
+worth, activity is derived from rows with the AI layer absent from it, and unmeasured
+dimensions are listed by name. A test asserts the payload carries no score, rank or percentile
+and no probability language.
+
+*Found by its own test:* `projects` keys on `owner_id`, not `user_id`. The provenance helper
+assumed otherwise and Drizzle emitted a query with an empty column in the `WHERE` clause —
+failing at the database rather than at the type checker. Also a note for whoever writes the
+next module: a generic over Drizzle table column types buys nothing and cost three attempts in
+this file and three more in the reports module. Cast once, at the boundary, where it is visible.
+
+### 17.13 Next action - Phase 11
+
+Search, notifications for the remaining surfaces, deployment hardening (rate-limit budgets,
+observability, backup/restore drills), and the UI. Verified state after Phase 10: **670 tests
+passing**, typecheck/lint/build green, 59 tables, 96 foreign keys, 73 check constraints, 208
+indexes, 771 columns. Migrations `0000`–`0007`.
+
+One process note: `npm run db:verify` does **not** apply migrations. Running it after editing
+a schema verifies the previous schema and reports success. `npm run db:migrate` must run first
+— worth folding into `npm run verify`, since the current order makes it easy to believe a
+migration was applied when it was not.

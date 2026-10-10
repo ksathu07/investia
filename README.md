@@ -13,7 +13,7 @@ potential — built on evidence, not prediction.
 
 ## Status
 
-Phases 0–9 are complete, verified and committed. The table below is the honest state of the
+Phases 0–10 are complete, verified and committed. The table below is the honest state of the
 repository — nothing is claimed that is not built and tested.
 
 | Phase | Scope | Status |
@@ -28,10 +28,14 @@ repository — nothing is claimed that is not built and tested.
 | 7 | Mentorship | **Done** — explained matching, consent-first requests, feedback as evidence |
 | 8 | Opportunities + support | **Done** — explained matching, release only against verified work |
 | 9 | Notifications, messaging, admin review | **Done** — 18-key registry, closed-circle threads, campaign review gate |
-| 10–14 | Documents, dashboards, remaining surfaces, deployment | Not started (schema exists) |
+| 10 | Remaining notifications, reports, documents, dashboard | **Done** — moderation intake, proposals-never-asserts, no headline number |
+| 11+ | Search, deployment hardening, UI | Not started (schema exists) |
 
 `npm run verify` (typecheck → lint → test → build) is the gate that must pass before any phase is
-called done. **Currently: 587 tests passing, 0 lint errors, 0 type errors, build green.**
+called done. **Currently: 670 tests passing, 0 lint errors, 0 type errors, build green.**
+
+> `npm run db:verify` does not apply migrations — run `npm run db:migrate` first, or it verifies
+> the previous schema and reports success.
 
 ---
 
@@ -57,6 +61,9 @@ called done. **Currently: 587 tests passing, 0 lint errors, 0 type errors, build
 | Messaging | `GET\|POST /api/messages`, `GET\|POST\|PATCH\|DELETE /api/messages/:id` |
 | Notifications | `GET\|PATCH /api/notifications`, `GET\|PUT /api/notifications/preferences` |
 | Admin review | `GET /api/admin/support/campaigns`, `POST /api/admin/support/campaigns/:id/review`, `POST /api/admin/messages/:id/remove` |
+| Reports | `GET\|POST /api/reports`, `GET /api/reports/:id`, `GET /api/admin/reports`, `POST /api/admin/reports/:id/resolve` |
+| Documents | `GET\|POST /api/documents`, `GET\|DELETE /api/documents/:id`, `GET\|POST\|PATCH\|DELETE /api/documents/:id/extraction` |
+| Dashboard | `GET /api/dashboard` |
 
 Ten properties hold across all of it:
 
@@ -98,10 +105,21 @@ Ten properties hold across all of it:
     conversation exists. Moderators are the deliberate exception: they need
     `moderation:manage`, not participation, and gain no read access to threads they are not in.
 12. **Authority is checked in the service, not only on the route.** Where a permission comes from a
-    role rather than from the resource being acted on — reviewing a campaign, removing a message —
-    the check lives in the service. A campaign owner holding `support:review` cannot approve their
-    own campaign, and `riskDisclosureVersion` is a database constraint rather than something a UI
-    component remembers to render. Both were real holes; both are why.
+    role rather than from the resource being acted on — reviewing a campaign, removing a message,
+    resolving a report — the check lives in the service. A campaign owner holding `support:review`
+    cannot approve their own campaign, and `riskDisclosureVersion` is a database constraint rather
+    than something a UI component remembers to render. Both were real holes; both are why.
+13. **Reporting is invisible to the reported party.** Anyone may file a report; nobody is told they
+    were reported, because the only response that helps is changing behaviour. The reporter is told
+    the outcome, including a dismissal — being told "we looked and it was fine" is different from
+    being left in silence, and silence is how people stop reporting.
+14. **A document proposes; it never asserts.** Uploading a CV produces *suggestions* for your
+    profile, each carrying the line it came from. You accept them one at a time, and everything
+    they create is **self-reported**. An upload can never make anything verified — only somebody
+    else examining something can.
+15. **There is no headline number.** The dashboard leads with the split between what somebody else
+    has checked and what is your own word, plus gaps that are each a fact about a specific record.
+    Dimensions with no data are listed as unmeasured, never as zero.
 
 ---
 

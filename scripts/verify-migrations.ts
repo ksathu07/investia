@@ -1,5 +1,8 @@
 import { sql } from 'drizzle-orm';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { Db } from '../src/server/db/client';
 import { closeDb, getDb } from '../src/server/db/client';
 import { queryRows } from '../src/server/db/raw';
 import { logger } from '../src/server/lib/logger';
@@ -104,9 +107,132 @@ const CRITICAL_INDEXES = [
   'ai_runs_prompt_idx',
 ];
 
+/**
+ * Invariants that must exist *by name*.
+ *
+ * These replace what used to be floor counts — "at least 30 check constraints" — and floors
+ * are why this script passed against a schema that had not been migrated. A floor is set low
+ * enough to tolerate a partial migration, which means it also tolerates a *missing* one:
+ * two constraints were added in Phase 9 and `db:verify` reported success without them
+ * applied. A named check either exists or it does not.
+ *
+ * Each of these encodes a rule that was previously a comment:
+ *  - `riskDisclosureVersion` claimed to be "enforced by the UI component" and was not
+ *  - `mentor_requests_no_self_mentorship` claimed to prevent self-mentorship and could not,
+ *    because the check referenced a column that did not exist on that table
+ */
+const CRITICAL_CHECK_CONSTRAINTS = [
+  // Compliance: support may never model a security or a return.
+  'support_campaigns_no_investment_kind',
+  'support_campaigns_public_requires_disclosure',
+  'support_campaigns_approved_is_public',
+  'support_contributions_monetary_requires_amount',
+  'support_milestones_release_range',
+  // Messaging: a blank message is not a message.
+  'messages_body_not_blank',
+  // Reports cannot be closed without saying what was decided.
+  'reports_resolved_requires_resolution',
+  // "Not measured" must not be stored as zero, and a match score must stay in range.
+  'potential_dimension_score_range',
+  'opportunity_matches_score_range',
+  'opportunities_openings_positive',
+  'opportunities_award_non_negative',
+];
+
+/**
+ * Compare the migrations on disk against the ones the database has applied.
+ *
+ * Pure, and exported so it can be tested without a database. The bug this exists to prevent
+ * is specific and repeatable: edit a schema, run `db:verify`, get a green tick, and ship
+ * code written against columns that do not exist.
+ */
+export function compareMigrationLedger(
+  expected: number,
+  applied: number,
+  newestTag: string | null,
+): string | null {
+  if (expected === applied) return null;
+
+  if (applied < expected) {
+    return (
+      `schema is behind: ${expected - applied} migration(s) on disk have not been applied ` +
+      `(ledger has ${applied}, journal expects ${expected}). ` +
+      `Run \`npm run db:migrate\`${newestTag ? ` — the newest is ${newestTag}` : ''}. ` +
+      `This check is read-only by design so it can be pointed at production; verifying a ` +
+      `stale schema reports success, which is worse than not checking at all.`
+    );
+  }
+
+  return (
+    `schema is ahead of the journal: ${applied} applied but only ${expected} on disk. ` +
+    `The database has migrations this checkout does not contain.`
+  );
+}
+
+/**
+ * Foreign keys that must exist *by name*.
+ *
+ * The referential rules the product depends on: a verification record points at evidence and
+ * at whoever reviewed it, a contribution points at the campaign it was made to, a message
+ * points at the thread it belongs to. Losing any of these does not crash anything obvious —
+ * it leaves an orphaned record that looks valid.
+ */
+const CRITICAL_FOREIGN_KEYS = [
+  'evidence_user_id_users_id_fk',
+  'verification_records_evidence_id_evidence_id_fk',
+  'verification_records_reviewer_id_users_id_fk',
+  'verification_records_revoked_by_users_id_fk',
+  'support_contributions_campaign_id_support_campaigns_id_fk',
+  'support_contributions_contributor_id_users_id_fk',
+  'messages_thread_id_message_threads_id_fk',
+  'messages_sender_id_users_id_fk',
+  'messages_removed_by_users_id_fk',
+  'document_extractions_document_id_documents_id_fk',
+];
+
+/**
+ * Migration ledger check.
+ *
+ * `db:verify` does not apply migrations — it is read-only on purpose, so it can be pointed at
+ * production without writing to it. That makes it easy to run it after editing a schema and
+ * believe a migration had been applied. Comparing the journal against the applied ledger is
+ * the check that catches that, and unlike a count of tables it fails for the specific reason.
+ */
+async function verifyMigrationLedger(db: Db): Promise<string[]> {
+  let journal: { entries?: { tag?: string }[] };
+  try {
+    journal = JSON.parse(
+      readFileSync(join(process.cwd(), 'drizzle', 'meta', '_journal.json'), 'utf8'),
+    ) as { entries?: { tag?: string }[] };
+  } catch {
+    return ['could not read drizzle/meta/_journal.json; cannot tell whether the schema is current'];
+  }
+
+  const tags = (journal.entries ?? []).map((entry) => entry.tag).filter(Boolean) as string[];
+  const expected = journal.entries?.length ?? 0;
+
+  let applied = 0;
+  try {
+    const rows = await queryRows<{ count: number }>(
+      db,
+      sql`select count(*)::int as count from drizzle.__drizzle_migrations`,
+    );
+    applied = rows[0]?.count ?? 0;
+  } catch {
+    return ['the drizzle migration ledger is unreadable; has any migration ever been applied?'];
+  }
+
+  const drift = compareMigrationLedger(expected, applied, tags[tags.length - 1] ?? null);
+  return drift ? [drift] : [];
+}
+
 async function verify(): Promise<void> {
   const db = await getDb();
   const failures: string[] = [];
+
+  // First, and before anything else: is this even the schema the code expects? Every other
+  // check below is meaningless against a database that has not been migrated.
+  failures.push(...(await verifyMigrationLedger(db)));
 
   const tableRows = await queryRows<{ table_name: string }>(
     db,
@@ -143,22 +269,35 @@ async function verify(): Promise<void> {
         where t.typtype = 'e' and n.nspname = 'public'`,
   );
   if (enumRows.length < 40) {
+    // A generous floor rather than a name: enum *values* are what matter and those are
+    // checked per-value by the application and the schema guardrail test, not here.
     failures.push(`expected at least 40 enum types, found ${enumRows.length}`);
   }
 
-  const fkRows = await queryRows<{ count: number }>(
+  const fkRows = await queryRows<{ conname: string }>(
     db,
-    sql`select count(*)::int as count from pg_constraint where contype = 'f'`,
+    sql`select conname from pg_constraint where contype = 'f'`,
   );
-  const fkCount = fkRows[0]?.count ?? 0;
-  if (fkCount < 70) failures.push(`expected at least 70 foreign keys, found ${fkCount}`);
+  const fkNames = new Set(fkRows.map((row) => row.conname));
+  const missingFks = CRITICAL_FOREIGN_KEYS.filter((name) => !fkNames.has(name));
+  if (missingFks.length > 0) {
+    failures.push(`missing foreign keys (records could be orphaned): ${missingFks.join(', ')}`);
+  }
+  const fkCount = fkNames.size;
 
-  const checkRows = await queryRows<{ count: number }>(
+  const checkRows = await queryRows<{ conname: string }>(
     db,
-    sql`select count(*)::int as count from pg_constraint where contype = 'c' and connamespace = 'public'::regnamespace`,
+    sql`select conname from pg_constraint where contype = 'c' and connamespace = 'public'::regnamespace`,
   );
-  const checkCount = checkRows[0]?.count ?? 0;
-  if (checkCount < 30) failures.push(`expected at least 30 check constraints, found ${checkCount}`);
+  const checkNames = new Set(checkRows.map((row) => row.conname));
+  const missingChecks = CRITICAL_CHECK_CONSTRAINTS.filter((name) => !checkNames.has(name));
+  if (missingChecks.length > 0) {
+    // A named invariant that has silently disappeared is a compliance finding, not a
+    // cosmetic one. Listed individually so the message says which rule is unprotected.
+    failures.push(`missing check constraints (invariants not enforced): ${missingChecks.join(', ')}`);
+  }
+  // Still counted, for the log line, but no longer used as a pass/fail floor.
+  const checkCount = checkNames.size;
 
   const indexRows = await queryRows<{ indexname: string }>(
     db,

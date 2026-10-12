@@ -22,6 +22,7 @@ export type NavKey =
   | 'support'
   | 'mentors'
   | 'messages'
+  | 'reports'
   | 'opportunities'
   | 'notifications';
 

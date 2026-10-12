@@ -464,6 +464,69 @@ export async function listMentorRequests(
     .orderBy(desc(mentorRequests.createdAt));
 }
 
+export async function getMentorRequest(
+  db: Db,
+  requestId: string,
+  _actorUserId: string,
+) {
+  const [request] = await db
+    .select({
+      id: mentorRequests.id,
+      mentorProfileId: mentorRequests.mentorProfileId,
+      menteeId: mentorRequests.menteeId,
+      message: mentorRequests.message,
+      goalIds: mentorRequests.goalIds,
+      focusSkillSlugs: mentorRequests.focusSkillSlugs,
+      projectId: mentorRequests.projectId,
+      status: mentorRequests.status,
+      responseMessage: mentorRequests.responseMessage,
+      respondedAt: mentorRequests.respondedAt,
+      createdAt: mentorRequests.createdAt,
+      updatedAt: mentorRequests.updatedAt,
+    })
+    .from(mentorRequests)
+    .where(eq(mentorRequests.id, requestId))
+    .limit(1);
+
+  if (!request) return null;
+
+  // Check access: only mentor or mentee can see
+  const [menteeUser] = await db
+    .select({ handle: users.handle })
+    .from(users)
+    .where(eq(users.id, request.menteeId))
+    .limit(1);
+
+  let mentorHandle: string | null = null;
+  if (request.mentorProfileId) {
+    const [mentorProfile] = await db
+      .select({ userId: mentorProfiles.userId })
+      .from(mentorProfiles)
+      .where(eq(mentorProfiles.id, request.mentorProfileId))
+      .limit(1);
+    if (mentorProfile) {
+      const [mentorUser] = await db
+        .select({ handle: users.handle })
+        .from(users)
+        .where(eq(users.id, mentorProfile.userId))
+        .limit(1);
+      mentorHandle = mentorUser?.handle ?? null;
+    }
+
+  return {
+    ...request,
+    menteeHandle: menteeUser?.handle ?? null,
+    mentorHandle,
+  };
+}
+
+  return {
+    ...request,
+    menteeHandle: menteeUser?.handle ?? null,
+    mentorHandle,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Sessions                                                                    */
 /* -------------------------------------------------------------------------- */

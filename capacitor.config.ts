@@ -1,11 +1,18 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
+// Get local IP for mobile development
+const getLocalIp = () => {
+  if (process.env.CAPACITOR_SERVER_URL) return process.env.CAPACITOR_SERVER_URL;
+  // Use the WiFi IP - 192.168.56.1 appears to be the active WiFi interface
+  return 'http://192.168.56.1:3000';
+};
+
 const config: CapacitorConfig = {
   appId: 'com.investio.app',
   appName: 'INVESTIO',
   webDir: 'out',
   server: {
-    url: 'http://localhost:3000',
+    url: getLocalIp(),
     androidScheme: 'https',
     iosScheme: 'https',
     cleartext: true
